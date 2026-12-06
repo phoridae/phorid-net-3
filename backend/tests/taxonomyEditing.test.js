@@ -57,6 +57,11 @@ function request(method, url, body, token = "admin", target = router) {
   });
 }
 const query = (sql, params = []) => call("query", sql, params);
+function assertVoucherWithoutSpecies(voucher) {
+  for (const field of ["species_id", "species", "legacy_species_id", "legacy_species"]) {
+    assert.equal(Object.hasOwn(voucher, field), false, field);
+  }
+}
 const put = (characterId, body, descriptionId = 1) => request("PUT", `/descriptions/${descriptionId}/observations/${characterId}`, body);
 
 test("every editing endpoint is admin-only before a connection is acquired", async () => {
@@ -82,6 +87,7 @@ test("every editing endpoint is admin-only before a connection is acquired", asy
     ["POST", "/descriptions/1/publications"], ["DELETE", "/descriptions/1/publications/1"],
     ["POST", "/workspaces/1/species/import"], ["POST", "/characters/with-states"],
     ["GET", "/workspaces/1/specimens"], ["GET", "/workspaces/1/specimens/1/identification"], ["PUT", "/workspaces/1/specimens/1/identification"], ["GET", "/specimen-references/1/external-taxonomy"],
+    ["GET", "/workspaces/1/specimens/1/identification-suggestion"],
     ["POST", "/species/import"], ["POST", "/specimen-references/import"],
     ["GET", "/specimen-references/search"], ["GET", "/specimen-references/duplicates"],
   ];
@@ -94,13 +100,19 @@ test("every editing endpoint is admin-only before a connection is acquired", asy
 });
 
 test("create and patch workspace with defaults, validation and exact BIGINT serialization", async () => {
+  assert.equal((await request("POST", "/workspaces", { description: "No name" })).status, 400);
   const created = await request("POST", "/workspaces", { name: "Revision" });
   assert.equal(created.status, 201);
   assert.equal(created.body.owner_uid, "editor");
   assert.equal(created.body.visibility, "private");
-  const changed = await request("PATCH", `/workspaces/${created.body.id}`, { description: "Notes", visibility: "shared" });
-  assert.equal(changed.body.name, "Revision");
+  const changed = await request("PATCH", `/workspaces/${created.body.id}`, { name: "Updated revision", description: "Notes" });
+  assert.equal(changed.status, 200);
+  assert.equal(changed.body.name, "Updated revision");
   assert.equal(changed.body.description, "Notes");
+  assert.equal(changed.body.visibility, "private");
+  const listed = await request("GET", "/workspaces", undefined, "admin", readRouter);
+  assert.deepEqual(listed.body.find(({ id }) => id === created.body.id), changed.body);
+  assert.equal((await request("PATCH", `/workspaces/${created.body.id}`, { visibility: "shared" })).body.visibility, "shared");
   assert.equal((await request("PATCH", "/workspaces/999", { name: "Missing" })).status, 404);
   await query("INSERT INTO workspaces (id, name) VALUES ('9007199254740993', 'Big')");
   assert.equal((await request("POST", "/workspaces", { name: "Next" })).body.id, "9007199254740994");
@@ -184,7 +196,9 @@ test("descriptions require species membership and allow alternative workspace/sp
   assert.equal((await request("POST", "/descriptions", { workspace_id: 1, species_id: 1, sex_scope: "female" })).status, 201);
 });
 
-test("fixture foreign-key actions match the authoritative MySQL schema", async () => {
+test("fixture uses the final voucher schema and preserves all other foreign-key actions", async () => {
+  const voucherColumns = await query("PRAGMA table_info(specimen_references)");
+  assert.equal(voucherColumns.some((column) => column.name === "species_id"), false);
   const schema = readFileSync(path.join(__dirname, "../../db/schema/johnhash_phorid_taxonomy.sql"), "utf8");
   const tables = await query("SELECT name FROM sqlite_master WHERE type = 'table' AND name <> 'sqlite_sequence'");
   for (const { name } of tables) {
@@ -193,6 +207,7 @@ test("fixture foreign-key actions match the authoritative MySQL schema", async (
     for (const match of block.join("\n").matchAll(/FOREIGN KEY \(([^)]+)\) REFERENCES `([^`]+)` \(([^)]+)\)(?: ON DELETE (CASCADE|SET NULL))?/g)) {
       const columns = match[1].replace(/`/g, "").split(",").map((v) => v.trim());
       const referenced = match[3].replace(/`/g, "").split(",").map((v) => v.trim());
+      if (name === "specimen_references" && columns.includes("species_id")) continue;
       columns.forEach((column, index) => expected.push(`${column}:${match[2]}:${referenced[index]}:${match[4] || "NO ACTION"}`));
     }
     const actual = (await query(`PRAGMA foreign_key_list(${name})`))
@@ -201,10 +216,19 @@ test("fixture foreign-key actions match the authoritative MySQL schema", async (
   }
 });
 
-test("creator identity is authenticated; explicit admin ownership and preparer attribution remain supported", async () => {
-  const workspace = await request("POST", "/workspaces", { name: "Delegated", owner_uid: "research-owner" });
-  assert.equal(workspace.body.owner_uid, "research-owner");
-  assert.equal((await request("PATCH", `/workspaces/${workspace.body.id}`, { owner_uid: null })).body.owner_uid, null);
+test("workspace ownership is server-assigned and editing remains admin-wide", async () => {
+  const rejected = await request("POST", "/workspaces", { name: "Delegated", owner_uid: "research-owner" });
+  assert.deepEqual(rejected, { status: 400, body: { error: "Unsupported field: owner_uid" } });
+  await query("UPDATE workspaces SET owner_uid = ? WHERE id = 1", ["research-owner"]);
+  const reassignment = await request("PATCH", "/workspaces/1", { owner_uid: "editor" });
+  assert.deepEqual(reassignment, { status: 400, body: { error: "Unsupported field: owner_uid" } });
+  const edit = await request("PATCH", "/workspaces/1", { name: "Admin edit" });
+  assert.equal(edit.status, 200);
+  assert.equal(edit.body.name, "Admin edit");
+  assert.equal(edit.body.owner_uid, "research-owner");
+});
+
+test("character attribution is authenticated and explicit description preparers remain supported", async () => {
   const description = await request("POST", "/descriptions", { workspace_id: 1, species_id: 1, prepared_by_uid: "research-preparer" });
   assert.equal(description.body.prepared_by_uid, "research-preparer");
   assert.equal((await request("PATCH", `/descriptions/${description.body.id}`, { prepared_by_uid: null })).body.prepared_by_uid, null);
@@ -246,6 +270,23 @@ test("DELETE species cascades memberships/descriptions across workspaces while p
   assert.equal((await query("SELECT * FROM workspaces")).length, 2);
   assert.equal((await query("SELECT * FROM workspace_characters")).length, 3);
   assert.equal((await query("SELECT * FROM publications")).length, 1);
+  assert.equal((await query("SELECT * FROM specimen_references")).length, 1);
+});
+
+test("DELETE species returns controlled conflicts for identifications and key descriptions", async () => {
+  await addEvidence();
+  await request("PUT", identificationUrl(2, "1"), { species_id: "1" });
+  const identificationConflict = await request("DELETE", "/species/1");
+  assert.deepEqual(identificationConflict, { status: 409, body: { error: "Cannot delete species: workspace specimen identifications reference it" } });
+  assert.equal((await request("GET", identificationUrl(2, "1"))).body.species_id, "1");
+
+  const working = await createWorkingSpecies();
+  await request("PUT", identificationUrl(2, "1"), { species_id: working.id });
+  await query("INSERT INTO key_descriptions (key_id, description_id) VALUES (1, 1)");
+  const keyConflict = await request("DELETE", "/species/1");
+  assert.deepEqual(keyConflict, { status: 409, body: { error: "Cannot delete species: its descriptions are referenced by an identification key" } });
+  assert.equal((await detail()).body.species.id, "1");
+  assert.equal((await query("SELECT * FROM workspace_species WHERE species_id = 1")).length, 2);
   assert.equal((await query("SELECT * FROM specimen_references")).length, 1);
 });
 
@@ -742,7 +783,7 @@ test("duplicate GBIF and COL XR identifiers independently return controlled 409 
   assert.equal((await request("POST", "/species", { ...fields, gbif_taxon_key: "7654321", col_xr_taxon_key: "UNUSED" })).status, 201);
 });
 
-test("workspace, description, specimen, provenance and key species reads include both external identifiers", async () => {
+test("workspace identification, description and key species reads include both external identifiers", async () => {
   await query("UPDATE species SET gbif_taxon_key = '1234567', col_xr_taxon_key = 'Q2M4' WHERE id = 1");
   const check = (species) => {
     assert.equal(species.gbif_taxon_key, "1234567");
@@ -752,19 +793,20 @@ test("workspace, description, specimen, provenance and key species reads include
   assert.equal(workspaceSpecies.status, 200);
   check(workspaceSpecies.body[0]);
   const specimenId = await createSpecimen();
-  await query("UPDATE specimen_references SET species_id=1 WHERE id=?", [specimenId]); // legacy provenance fixture
-  const specimen = await request("GET", `/specimen-references/${specimenId}`);
-  check(specimen.body.species);
+  await request("PUT", identificationUrl(1, specimenId), { species_id: "1" });
+  const specimen = await request("GET", `/specimen-references/${specimenId}?workspace_id=1`);
+  check(specimen.body.workspace_identification.species);
+  assertVoucherWithoutSpecies(specimen.body);
   await linkSpecimen(specimenId);
   const raw = await assertObservation(specimenId);
-  check(raw.specimen_reference.species);
+  assertVoucherWithoutSpecies(raw.specimen_reference);
   await put(1, { state_ids: [1] });
   await specimenEvidence([raw.id]);
   const description = await detail();
   assert.equal(description.status, 200);
   check(description.body.species);
-  check(description.body.specimen_references[0].species);
-  check(description.body.character_observations[0].specimen_evidence[0].specimen_reference.species);
+  assertVoucherWithoutSpecies(description.body.specimen_references[0]);
+  assertVoucherWithoutSpecies(description.body.character_observations[0].specimen_evidence[0].specimen_reference);
   await query("INSERT INTO key_characters (key_id,character_id) VALUES (1,1)");
   await query("INSERT INTO key_descriptions (key_id,description_id) VALUES (1,1)");
   const candidates = await request("GET", "/1/candidates", undefined, "admin", keyRouter);
@@ -982,18 +1024,63 @@ function mockLive(t, rows = [liveOccurrence]) {
 }
 const specimenLookup = (q, source = "cache", token = "admin") => request("GET", `/lookup/gbif/specimens?${new URLSearchParams({ q, source })}`, undefined, token, readRouter);
 
-test("global specimen search is independent of workspace and legacy species is explicitly readable", async () => {
-  const specimenId = await createSpecimen();
-  await query("UPDATE specimen_references SET species_id=1 WHERE id=?", [specimenId]); // legacy fixture only
-  const global = await request("GET", "/specimen-references/search?q=Testphora");
-  assert.equal(global.body[0].id, specimenId);
-  assert.equal(global.body[0].legacy_species.id, "1");
-  assert.equal(global.body[0].workspace_identification, null);
-  for (const workspaceId of ["1", "2"]) {
-    const scoped = await request("GET", `/specimen-references/search?q=&workspace_id=${workspaceId}`);
-    assert.deepEqual(scoped.body.map((row) => row.id), [specimenId]);
-    assert.equal(scoped.body[0].workspace_identification, null);
+const registrySearch = (q, workspace_id) => request("GET", `/specimen-references/search?${new URLSearchParams({ q, ...(workspace_id ? { workspace_id } : {}) })}`);
+
+test("global registry search matches voucher fields and only the requested workspace's curated names", async () => {
+  const result = await request("POST", "/specimen-references", { reference_type: "local", institution_code: "LACM", collection_code: "ENT", catalog_number: "093601", specimen_label: "Spotted voucher" });
+  assert.equal(result.status, 201);
+  assertVoucherWithoutSpecies(result.body);
+  assert.equal(result.body.workspace_identification, null);
+  const { id } = result.body;
+  const working = await createWorkingSpecies();
+  await request("PUT", identificationUrl(1, id), { species_id: "1" });
+  await request("PUT", identificationUrl(2, id), { species_id: working.id });
+  await assertObservation(id);
+
+  for (const q of ["LACM", "ENT", "093601", "Spotted", "LACM ENT voucher", id]) {
+    const global = await registrySearch(q);
+    assert.equal(global.status, 200, global.error?.message);
+    assert.deepEqual(global.body.map((row) => row.id), [id]);
+    assertVoucherWithoutSpecies(global.body[0]);
+    assert.equal(global.body[0].workspace_identification, null);
+    assert.equal(global.body[0].observation_count, 1);
   }
+  for (const q of ["Testphora alpha", "AZ-17"]) assert.deepEqual((await registrySearch(q)).body, []);
+  assert.deepEqual((await registrySearch("ENT AZ-17", 1)).body, []);
+  assert.deepEqual((await registrySearch("Testphora alpha", 2)).body, []);
+  assert.equal((await registrySearch("LACM alpha", 1)).body[0].workspace_identification.species_id, "1");
+  assert.equal((await registrySearch("ENT AZ-17", 2)).body[0].workspace_identification.species_id, working.id);
+});
+
+test("global registry search finds cached scientific and accepted names across candidate pages", async (t) => {
+  await seedOccurrence({ accepted_scientific_name: "Myriophora kungae" });
+  await seedOccurrence({ gbifid: "4021395743", accepted_scientific_name: "Myriophora kungae" }); // Outside the registry.
+  const imported = await request("POST", "/specimen-references/import", { gbif_occurrence_key: "4021395742", workspace_id: "1", species_id: "1" });
+  assert.equal(imported.status, 200, imported.error?.message);
+  const { id } = imported.body.specimen;
+  const keys = Array.from({ length: 105 }, (_, index) => String(5000000000 + index));
+  await query(`INSERT INTO specimen_references (reference_type, gbif_occurrence_key) VALUES ${keys.map(() => "('gbif', ?)").join(", ")}`, keys);
+  const live = t.mock.method(global, "fetch", async () => { throw new Error("Registry search must use cached data"); });
+
+  for (const q of ["Myriophora wellsorum Brown", "Myriophora kungae", "ENT KUNGAE", "4021395742"]) {
+    const result = await registrySearch(q);
+    assert.equal(result.status, 200, result.error?.message);
+    assert.deepEqual(result.body.map((row) => row.id), [id]);
+    assert.equal(result.body[0].workspace_identification, null);
+    assert.equal(result.body[0].external_taxonomy.scientific_name, "Myriophora wellsorum Brown");
+    assert.equal(result.body[0].external_taxonomy.accepted_scientific_name, "Myriophora kungae");
+  }
+  assert.deepEqual((await registrySearch("ENT % KUNGAE")).body, []);
+  assert.equal((await registrySearch("alpha kungae", 1)).body[0].id, id);
+  assert.deepEqual((await registrySearch("alpha kungae", 2)).body, []);
+  assert.equal((await workspaceSpecimens(1, "kungae")).body[0].id, id);
+  assert.deepEqual((await workspaceSpecimens(2, "kungae")).body, []);
+  assert.equal(live.mock.callCount(), 0);
+
+  t.mock.method(require("../dbGbif"), "query", async () => { throw new Error("Research cache unavailable"); });
+  const localMatch = await registrySearch("ENT");
+  assert.deepEqual(localMatch.body.map((row) => row.id), [id]);
+  assert.equal(localMatch.body[0].external_taxonomy, null);
 });
 
 test("cache fuzzy specimen lookup matches combinations of real schema fields", async () => {
@@ -1073,13 +1160,13 @@ test("lookup annotates existing specimens and resolves suggested species by COL,
   assert.equal((await specimenLookup("LACM")).body.results[0].species_suggestion, null);
 });
 
-test("global occurrence import is idempotent and writes no legacy or workspace assignment", async () => {
+test("global occurrence import is idempotent and creates no workspace identification", async () => {
   await seedOccurrence();
   const values = { gbif_occurrence_key: "4021395742", specimen_label: "Voucher" };
   const first = await request("POST", "/specimen-references/import", values);
   assert.equal(first.status, 200);
   assert.equal(first.body.created, true);
-  assert.equal(first.body.specimen.species_id, null);
+  assertVoucherWithoutSpecies(first.body.specimen);
   assert.equal(first.body.specimen.collection_code, "ENT");
   await query("DELETE FROM gbif_occurrence_phoridae");
   const retry = await request("POST", "/specimen-references/import", values);
@@ -1094,7 +1181,7 @@ test("live fallback imports a global voucher without identification", async (t) 
   const fetch = mockLive(t);
   const result = await request("POST", "/specimen-references/import", { gbif_occurrence_key: "4021395742" });
   assert.equal(result.status, 200);
-  assert.equal(result.body.specimen.species_id, null);
+  assertVoucherWithoutSpecies(result.body.specimen);
   assert.equal(result.body.specimen.collection_code, "ENT");
   assert.equal(fetch.mock.calls[0].arguments[0].pathname, "/v1/occurrence/4021395742");
 });
@@ -1106,7 +1193,7 @@ test("manual duplicate discovery warns without imposing identity or uniqueness",
   assert.equal(duplicates.status, 200);
   assert.equal(duplicates.body.length, 1);
   assert.equal(duplicates.body[0].id, first.body.id);
-  assert.equal(duplicates.body[0].legacy_species, null);
+  assertVoucherWithoutSpecies(duplicates.body[0]);
   assert.equal((await request("POST", "/specimen-references", values)).status, 201);
   assert.equal((await request("GET", "/specimen-references/duplicates")).status, 400);
 });
@@ -1161,10 +1248,11 @@ test("missing live occurrences yield an empty lookup and a controlled import 404
 test("live fuzzy lookup selects the accepted exact family and filters broad upstream matches", async (t) => {
   const fetch = t.mock.method(global, "fetch", async (url) => ({ ok: true, status: 200, json: async () => url.pathname === "/v1/species/search" ? {
     results: [{ key: 12, rank: "FAMILY", canonicalName: "Phoridae", taxonomicStatus: "SYNONYM" }, { key: 9502, rank: "FAMILY", canonicalName: "Phoridae", taxonomicStatus: "ACCEPTED" }],
-  } : { results: [liveOccurrence, { ...liveOccurrence, key: 123, specificEpithet: "other", species: "Myriophora other" }] } }));
+  } : { results: [liveOccurrence, { ...liveOccurrence, key: 123, specificEpithet: "other", species: "Myriophora other", scientificName: "Myriophora other" }] } }));
   const response = await specimenLookup("LACM wellsorum", "live_gbif");
   assert.equal(response.status, 200);
   assert.equal(response.body.results.length, 1);
+  assert.equal(response.body.results[0].scientific_name, "Myriophora wellsorum Brown");
   assert.equal(fetch.mock.calls[1].arguments[0].searchParams.get("familyKey"), "9502");
   assert.equal(fetch.mock.calls[0].arguments[0].searchParams.get("datasetKey"), gbifTaxonomy.BACKBONE);
 });
@@ -1253,7 +1341,7 @@ test("cache and live imports normalize redundant identities including user-suppl
   const [stored] = await query("SELECT * FROM specimen_references WHERE id = ?", [result.body.specimen.id]);
   assert.equal(stored.catalog_number, "093601");
   // Legacy records are compared through the same normalizer without a migration.
-  await query("INSERT INTO specimen_references (reference_type, species_id, institution_code, collection_code, catalog_number) VALUES ('local',1,'LACM','ENT','LACM ENT 093601')");
+  await query("INSERT INTO specimen_references (reference_type, institution_code, collection_code, catalog_number) VALUES ('local','LACM','ENT','LACM ENT 093601')");
   for (const catalog of ["093601", "LACM ENT 093601"]) {
     const duplicates = await request("GET", `/specimen-references/duplicates?${new URLSearchParams({ institution_code: "LACM", collection_code: "ENT", catalog_number: catalog })}`);
     assert.equal(duplicates.body.length, 2);
@@ -1302,7 +1390,7 @@ test("GBIF source identity is protected while reassignment and curated metadata 
   await request("PUT", `/workspaces/1/specimens/${id}/identification`, { species_id: working.id });
   const result = await request("PATCH", `/specimen-references/${id}`, { specimen_label: "Local label", notes: "Local interpretation" });
   assert.equal(result.status, 200);
-  assert.equal(result.body.species_id, null);
+  assertVoucherWithoutSpecies(result.body);
   assert.equal(result.body.specimen_label, "Local label");
   assert.equal(result.body.notes, "Local interpretation");
   for (const field of ["institution_code", "collection_code", "catalog_number", "gbif_occurrence_key", "reference_type"]) assert.equal(result.body[field], imported.body.specimen[field]);
@@ -1319,6 +1407,88 @@ test("GBIF import rejects source identity overrides", async () => {
 });
 
 const identificationUrl = (workspaceId, specimenId) => `/workspaces/${workspaceId}/specimens/${specimenId}/identification`;
+const suggestionUrl = (workspaceId, specimenId) => `${identificationUrl(workspaceId, specimenId)}-suggestion`;
+
+test("reuse suggestions group workspaces by global species ID and preserve the current identification", async (t) => {
+  await seedOccurrence();
+  const imported = await request("POST", "/specimen-references/import", { gbif_occurrence_key: "4021395742" });
+  const { id } = imported.body.specimen;
+  const external = t.mock.method(gbifSpecimens, "resolveOccurrence", async () => { throw new Error("Workspace identifications take precedence"); });
+  const source = await request("PUT", identificationUrl(1, id), { species_id: "1", notes: "Original determination" });
+  const first = await request("GET", suggestionUrl(2, id));
+  assert.equal(first.status, 200, first.error?.message);
+  assert.equal(first.body.source, "workspace");
+  assert.equal(first.body.species.id, "1");
+  assert.deepEqual(first.body.alternatives, [{ species: first.body.species, workspaces: [{ id: "1", name: "Canada" }] }]);
+  assert.equal((await request("GET", identificationUrl(2, id))).body, null);
+  assert.equal((await request("GET", suggestionUrl(1, id))).body, null);
+
+  const third = await request("POST", "/workspaces", { name: "Mexico" });
+  await request("PUT", identificationUrl(third.body.id, id), { species_id: "1" });
+  const unanimous = await request("GET", suggestionUrl(2, id));
+  assert.equal(unanimous.body.species.id, "1");
+  assert.deepEqual(unanimous.body.alternatives[0].workspaces, [{ id: "1", name: "Canada" }, { id: third.body.id, name: "Mexico" }]);
+
+  const sameName = await request("POST", "/species", { genus: first.body.species.genus, specific_epithet: first.body.species.specific_epithet });
+  await request("PUT", identificationUrl(third.body.id, id), { species_id: sameName.body.id });
+  const conflict = await request("GET", suggestionUrl(2, id));
+  assert.equal(conflict.body.source, "conflict");
+  assert.equal(conflict.body.species, null);
+  assert.deepEqual(conflict.body.alternatives.map(({ species, workspaces }) => [species.id, workspaces[0].name]), [["1", "Canada"], [sameName.body.id, "Mexico"]]);
+  assert.equal((await request("GET", identificationUrl(2, id))).body, null);
+  assert.equal((await query("SELECT * FROM workspace_species WHERE workspace_id = 2 AND species_id = ?", [sameName.body.id])).length, 0);
+  assert.equal(external.mock.callCount(), 0);
+
+  const saved = await request("PUT", identificationUrl(2, id), { species_id: sameName.body.id });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.body.species_id, sameName.body.id);
+  assert.equal((await query("SELECT * FROM workspace_species WHERE workspace_id = 2 AND species_id = ?", [sameName.body.id])).length, 1);
+  assert.deepEqual(await request("GET", identificationUrl(1, id)), source);
+  assert.equal((await request("GET", identificationUrl(third.body.id, id))).body.species_id, sameName.body.id);
+  assert.equal((await query("SELECT * FROM specimen_references")).length, 1);
+  assert.equal((await request("GET", suggestionUrl(2, 999))).status, 404);
+  assert.equal((await request("GET", suggestionUrl(999, id))).status, 404);
+});
+
+test("GBIF reuse suggestions match a global species without writing an identification", async () => {
+  await seedOccurrence();
+  await query("UPDATE species SET gbif_taxon_key = '9608828' WHERE id = 1");
+  const { body } = await request("POST", "/specimen-references/import", { gbif_occurrence_key: "4021395742" });
+  const result = await request("GET", suggestionUrl(2, body.specimen.id));
+  assert.equal(result.status, 200, result.error?.message);
+  assert.equal(result.body.source, "gbif");
+  assert.equal(result.body.species.id, "1");
+  assert.deepEqual(await query("SELECT * FROM workspace_specimen_identifications"), []);
+  assert.equal((await request("GET", suggestionUrl(2, await createSpecimen()))).body, null);
+});
+
+test("an unmatched but verified GBIF species is imported only on explicit identification save", async (t) => {
+  await seedOccurrence({ species_key: null });
+  const { body } = await request("POST", "/specimen-references/import", { gbif_occurrence_key: "4021395742" });
+  const { id } = body.specimen;
+  const resolved = { genus: "Myriophora", specific_epithet: "wellsorum", species_status: "published", col_xr_taxon_key: "VERIFIED", gbif_taxon_key: null };
+  const matches = [{ ...resolved, importable: true }];
+  const search = t.mock.method(gbifTaxonomy, "search", async () => matches);
+  const resolve = t.mock.method(gbifTaxonomy, "resolveSpecies", async () => resolved);
+  const result = await request("GET", suggestionUrl(2, id));
+  assert.deepEqual(result, { status: 200, body: { source: "gbif", species: resolved, alternatives: [] } });
+  assert.deepEqual(search.mock.calls[0].arguments, ["Myriophora wellsorum", "SPECIES"]);
+  assert.equal((await query("SELECT * FROM species")).length, 1);
+  assert.deepEqual(await query("SELECT * FROM workspace_specimen_identifications"), []);
+  matches.push({ ...resolved, importable: true, col_xr_taxon_key: "ANOTHER" });
+  assert.equal((await request("GET", suggestionUrl(2, id))).body, null);
+
+  const choice = { col_xr_taxon_key: resolved.col_xr_taxon_key, notes: "Reviewed GBIF match" };
+  assert.equal((await request("PUT", identificationUrl(2, id), { ...choice, species_id: "1" })).status, 400);
+  const saved = await request("PUT", identificationUrl(2, id), choice);
+  assert.equal(saved.status, 200, saved.error?.message);
+  assert.equal(saved.body.species.col_xr_taxon_key, choice.col_xr_taxon_key);
+  assert.equal(saved.body.notes, choice.notes);
+  assert.deepEqual(resolve.mock.calls.map(({ arguments: args }) => args), [["VERIFIED"], ["VERIFIED"]]);
+  assert.equal((await query("SELECT * FROM workspace_species WHERE workspace_id = 2 AND species_id = ?", [saved.body.species_id])).length, 1);
+  assert.equal((await query("SELECT * FROM specimen_references")).length, 1);
+});
+
 test("workspace identifications are independent current interpretations with transactional membership", async () => {
   const id = await createSpecimen();
   const working = await createWorkingSpecies();
@@ -1335,27 +1505,26 @@ test("workspace identifications are independent current interpretations with tra
   assert.equal((await query("SELECT * FROM workspace_specimen_identifications")).length, 2);
   assert.equal((await query("SELECT * FROM workspace_species WHERE workspace_id=1")).length, 2);
   assert.equal((await query("SELECT * FROM workspace_species WHERE workspace_id=2")).length, 2);
-  assert.equal((await query("SELECT * FROM specimen_references WHERE id=?", [id]))[0].species_id, null);
+  assertVoucherWithoutSpecies((await query("SELECT * FROM specimen_references WHERE id=?", [id]))[0]);
   assert.equal((await request("DELETE", `/workspaces/1/species/${working.id}`)).status, 409);
 });
 
-test("legacy assignments remain readable but never fall back into workspace identification", async () => {
+test("voucher detail returns only the requested workspace identification", async () => {
   const id = await createSpecimen();
-  await query("UPDATE specimen_references SET species_id=1 WHERE id=?", [id]); // historical fixture
   const working = await createWorkingSpecies();
   const assigned = await request("PUT", identificationUrl(1, id), { species_id: working.id });
   assert.equal(assigned.status, 200);
-  for (const workspaceId of [1, 2]) {
-    const result = await request("GET", `/specimen-references/${id}?workspace_id=${workspaceId}`);
-    assert.equal(result.body.legacy_species.id, "1");
-    assert.equal(result.body.species_id, "1");
+  for (const workspaceId of [null, 1, 2]) {
+    const result = await request("GET", `/specimen-references/${id}${workspaceId ? `?workspace_id=${workspaceId}` : ""}`);
+    assert.equal(result.status, 200);
+    assertVoucherWithoutSpecies(result.body);
     assert.equal(result.body.workspace_identification?.species_id || null, workspaceId === 1 ? working.id : null);
   }
   assert.equal((await request("PATCH", `/specimen-references/${id}`, { species_id: working.id })).status, 400);
   assert.equal((await request("POST", "/specimen-references", { reference_type: "local", species_id: "1" })).status, 400);
 });
 
-test("workspace identification search annotates the global universe and supports future Data Entry filtering", async () => {
+test("global search includes reusable vouchers and supports an explicit workspace species filter", async () => {
   const id = await createSpecimen();
   const other = (await request("POST", "/specimen-references", { reference_type: "local", specimen_label: "Another" })).body.id;
   await request("PUT", identificationUrl(1, id), { species_id: "1" });
@@ -1394,10 +1563,13 @@ test("identification preserves all observation, publication, description and evi
   await specimenEvidence([observation.id]);
   const tables = ["specimen_references", "specimen_observations", "specimen_observation_states", "description_specimens", "description_specimen_publications", "character_observations", "observation_states", "character_observation_specimen_evidence", "description_publications", "publications", "species_descriptions"];
   const before = await Promise.all(tables.map((table) => query(`SELECT * FROM ${table}`)));
+  const beforeDetail = await detail();
+  assert.equal(beforeDetail.status, 200);
   const working = await createWorkingSpecies();
   await request("PUT", identificationUrl(1, id), { species_id: working.id });
   await request("PUT", identificationUrl(2, id), { species_id: "1" });
   assert.deepEqual(await Promise.all(tables.map((table) => query(`SELECT * FROM ${table}`))), before);
+  assert.deepEqual(await detail(), beforeDetail);
 });
 
 test("GBIF suggestion acceptance atomically creates species, voucher, workspace identification and membership", async (t) => {
@@ -1408,7 +1580,7 @@ test("GBIF suggestion acceptance atomically creates species, voucher, workspace 
   const first = await request("POST", "/specimen-references/import", values);
   assert.equal(first.status, 200, JSON.stringify(first));
   const specimen = first.body.specimen;
-  assert.equal(specimen.species_id, null);
+  assertVoucherWithoutSpecies(specimen);
   assert.equal(specimen.workspace_identification.species.specific_epithet, "kungae");
   assert.equal(specimen.workspace_identification.notes, "Reviewed suggestion");
   const speciesId = specimen.workspace_identification.species_id;
@@ -1431,7 +1603,7 @@ test("existing global suggestion is reused and no workspace means no species imp
   const resolve = t.mock.method(gbifTaxonomy, "resolveSpecies", async () => { throw new Error("Should reuse global record"); });
   const first = await request("POST", "/specimen-references/import", { gbif_occurrence_key: "4021395742" });
   assert.equal(first.status, 200);
-  assert.equal(first.body.specimen.species_id, null);
+  assertVoucherWithoutSpecies(first.body.specimen);
   assert.deepEqual(await query("SELECT * FROM workspace_specimen_identifications"), []);
   const accepted = await request("POST", "/specimen-references/import", { gbif_occurrence_key: "4021395742", workspace_id: "1", accept_gbif_identification: true });
   assert.equal(accepted.body.specimen.workspace_identification.species_id, "1");
@@ -1470,7 +1642,10 @@ test("external snapshot and explicit live GBIF names never overwrite workspace i
   assert.equal(fetch.mock.callCount(), 0);
   const cache = await request("GET", `/specimen-references/${id}/external-taxonomy`);
   assert.equal(cache.body.source, "cache");
+  assert.equal(cache.body.taxonomy.scientific_name, "Myriophora wellsorum Brown");
+  assert.equal(cache.body.taxonomy.accepted_scientific_name, "Myriophora kungae");
   const live = await request("GET", `/specimen-references/${id}/external-taxonomy?source=live_gbif`);
+  assert.equal(live.body.taxonomy.scientific_name, "Myriophora wellsorum Brown");
   assert.equal(live.body.taxonomy.accepted_scientific_name, "Myriophora changed");
   assert.equal((await request("GET", identificationUrl(1, id))).body.species_id, working.id);
 });
@@ -1479,7 +1654,7 @@ test("manual creation records only a workspace interpretation and accepts WIP sp
   const working = await createWorkingSpecies();
   const result = await request("POST", "/specimen-references", { reference_type: "local", institution_code: "TEST", catalog_number: "001", workspace_id: "1", species_id: working.id, identification_notes: "Provisional" });
   assert.equal(result.status, 201);
-  assert.equal(result.body.species_id, null);
+  assertVoucherWithoutSpecies(result.body);
   assert.equal(Object.hasOwn(result.body, "workspace_id"), false);
   assert.equal(result.body.workspace_identification.species.working_name, "AZ-17");
   assert.equal(result.body.workspace_identification.notes, "Provisional");
@@ -1489,6 +1664,27 @@ test("manual creation records only a workspace interpretation and accepts WIP sp
 });
 
 const workspaceSpecimens = (id, q = "") => request("GET", `/workspaces/${id}/specimens?${new URLSearchParams({ q })}`);
+test("an empty taxonomy database supports empty reads and the first voucher workflow", async () => {
+  await call("reset_empty");
+  assert.deepEqual(await registrySearch(""), { status: 200, body: [] });
+  assert.deepEqual(await registrySearch("any voucher"), { status: 200, body: [] });
+  assert.deepEqual(await request("GET", "/workspaces", undefined, "admin", readRouter), { status: 200, body: [] });
+  assert.equal((await workspaceSpecimens(1)).status, 404);
+  assert.equal((await request("GET", "/specimen-references/1")).status, 404);
+  assert.equal((await detail()).status, 404);
+  assert.deepEqual((await specimenLookup("LACM")).body.results, []);
+
+  const workspace = await request("POST", "/workspaces", { name: "First workspace" });
+  assert.equal(workspace.status, 201);
+  assert.deepEqual(await workspaceSpecimens(workspace.body.id), { status: 200, body: [] });
+  const id = await createSpecimen();
+  assert.equal((await registrySearch("TEST")).body[0].id, id);
+  assert.deepEqual(await workspaceSpecimens(workspace.body.id), { status: 200, body: [] });
+  const species = await createWorkingSpecies();
+  assert.equal((await request("PUT", identificationUrl(workspace.body.id, id), { species_id: species.id })).status, 200);
+  assert.equal((await workspaceSpecimens(workspace.body.id)).body[0].workspace_identification.species_id, species.id);
+});
+
 test("normal workspace list joins identifications without changing global voucher identity", async () => {
   const id = await createSpecimen();
   const working = await createWorkingSpecies();

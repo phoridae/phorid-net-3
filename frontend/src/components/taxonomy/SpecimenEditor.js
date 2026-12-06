@@ -1,7 +1,7 @@
 import { normalizeSpecimenIdentity } from "../../utils/specimenIdentity";
 import React, { useEffect, useState } from "react";
 import { Alert, Button, Checkbox, Drawer, Form, Input, Space, Spin, Table, Tag, Typography } from "antd";
-import { createTaxonomySpecimen, fetchTaxonomySpecimen, findSpecimenDuplicates, importTaxonomySpecimen, updateTaxonomySpecimen, putWorkspaceSpecimenIdentification, fetchSpecimenExternalTaxonomy } from "../../utils/api/taxonomy";
+import { createTaxonomySpecimen, fetchTaxonomySpecimen, findSpecimenDuplicates, importTaxonomySpecimen, updateTaxonomySpecimen, putWorkspaceSpecimenIdentification, fetchSpecimenExternalTaxonomy, fetchSpecimenIdentificationSuggestion } from "../../utils/api/taxonomy";
 import SpeciesPicker from "./SpeciesPicker";
 import { speciesName } from "./SpeciesManager";
 
@@ -32,9 +32,9 @@ function VoucherFields({ source }) {
   </>;
 }
 const metadata = (values, includeIdentity = true) => ({ ...(includeIdentity ? normalizeSpecimenIdentity(values) : {}), specimen_label: values.specimen_label?.trim() || null, notes: values.notes?.trim() || null });
-function IdentificationPicker({ workspace, species }) {
+function IdentificationPicker({ workspace, species, suggestedSpecies }) {
   return <Form.Item name="species_id" label={`Identification in ${workspace.name}`} rules={[{ required: true, message: "Choose a published or WIP species for this workspace." }]}>
-    <SpeciesPicker ariaLabel={`Identification in ${workspace.name}`} initialSpecies={species} />
+    <SpeciesPicker ariaLabel={`Identification in ${workspace.name}`} initialSpecies={species} suggestedSpecies={suggestedSpecies} />
   </Form.Item>;
 }
 export function CreateSpecimenForm({ workspace, candidate, onCreated, onOpen, onBusyChange }) {
@@ -116,12 +116,41 @@ function ExternalTaxonomy({ specimen }) {
     <Button disabled={state.loading} onClick={refresh}>Check current GBIF</Button>
   </section>;
 }
+const workspaceNames = ({ workspaces }) => workspaces.map(({ name }) => name).join(", ");
+
 function WorkspaceIdentification({ workspace, specimen, onSaved, onBusyChange }) {
+  const [form] = Form.useForm();
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
   const identification = String(specimen.workspace_identification?.workspace_id) === String(workspace.id) ? specimen.workspace_identification : null;
+  const [suggestion, setSuggestion] = useState(null);
+  const [lookingUp, setLookingUp] = useState(!identification);
+  const [suggestionError, setSuggestionError] = useState("");
+  const suggested = suggestion?.species && { ...suggestion.species, id: suggestion.species.id ?? externalChoice };
+  const alternatives = suggestion?.source === "conflict" ? suggestion.alternatives : [];
+  useEffect(() => {
+    if (identification) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    fetchSpecimenIdentificationSuggestion(workspace.id, specimen.id, { signal }).then((result) => {
+      if (signal.aborted) return;
+      setSuggestion(result);
+      if (result?.species && !form.getFieldValue("species_id")) {
+        form.setFieldValue("species_id", result.species.id ?? externalChoice);
+      }
+    }).catch(() => {
+      if (!signal.aborted) setSuggestionError("Could not load identification suggestions. You can still select a species.");
+    }).finally(() => {
+      if (!signal.aborted) setLookingUp(false);
+    });
+    return () => controller.abort();
+  }, [form, identification, specimen.id, workspace.id]);
+
   async function save(values) {
     setBusy(true); onBusyChange(true); setError("");
-    try { await putWorkspaceSpecimenIdentification(workspace.id, specimen.id, { species_id: values.species_id, notes: values.identification_notes || null }); onSaved(); }
+    const choice = values.species_id === externalChoice
+      ? { col_xr_taxon_key: suggested.col_xr_taxon_key }
+      : { species_id: values.species_id };
+    try { await putWorkspaceSpecimenIdentification(workspace.id, specimen.id, { ...choice, notes: values.identification_notes || null }); onSaved(); }
     catch (failure) { setError(failure.message); }
     finally { setBusy(false); onBusyChange(false); }
   }
@@ -129,9 +158,29 @@ function WorkspaceIdentification({ workspace, specimen, onSaved, onBusyChange })
     <Title level={5}>Workspace interpretation</Title>
     {!identification && <Paragraph>No identification in this workspace</Paragraph>}
     <Paragraph type="secondary">This interpretation affects only {workspace.name}. Saving includes the species in this workspace.</Paragraph>
+    {lookingUp && <Paragraph type="secondary" role="status">Checking identification suggestions…</Paragraph>}
+    {suggestionError && <Alert type="warning" message={suggestionError} />}
+    {suggestion?.source === "workspace" && <Paragraph>
+      <Text strong>Suggested from existing workspace identification</Text>
+      <br />{speciesName(suggested)} · <Text type="secondary">{workspaceNames(suggestion.alternatives[0])}</Text>
+    </Paragraph>}
+    {suggestion?.source === "gbif" && <Paragraph>
+      <Text strong>Suggested from GBIF</Text>
+      <br /><Text>{speciesName(suggested)}</Text>
+      {suggested.id === externalChoice && <><br /><Text type="secondary">Save this suggestion to import the species into the taxonomy database.</Text></>}
+    </Paragraph>}
+    {alternatives.length > 0 && <>
+      <Text strong>Multiple existing identifications</Text>
+      <ul>
+        {alternatives.map((alternative) => <li key={alternative.species.id}>
+          <Button type="link" disabled={busy} onClick={() => form.setFieldValue("species_id", alternative.species.id)}>{speciesName(alternative.species)}</Button>
+          <Text type="secondary">{workspaceNames(alternative)}</Text>
+        </li>)}
+      </ul>
+    </>}
     {error && <Alert type="error" message={error} />}
-    <Form layout="vertical" disabled={busy} initialValues={{ species_id: identification?.species_id, identification_notes: identification?.notes }} onFinish={save}>
-      <IdentificationPicker workspace={workspace} species={identification?.species} />
+    <Form form={form} layout="vertical" disabled={busy} initialValues={{ species_id: identification?.species_id, identification_notes: identification?.notes }} onFinish={save}>
+      <IdentificationPicker workspace={workspace} species={identification?.species || suggested} suggestedSpecies={alternatives.map(({ species }) => species)} />
       <Form.Item name="identification_notes" label="Identification notes"><Input.TextArea maxLength={16000} /></Form.Item>
       <Button htmlType="submit" type="primary" loading={busy}>Save workspace identification</Button>
     </Form>
@@ -166,7 +215,6 @@ export default function SpecimenEditor({ id, workspace, onClose, onSaved }) {
       <Title level={4}>Voucher identity</Title>
       <Paragraph>Internal specimen record ID: {specimen.id} · {specimenIdentity(specimen)}</Paragraph>
       <Space><Tag>{specimen.reference_type}</Tag><Text>Character observations: {specimen.observation_count}</Text></Space>
-      {specimen.legacy_species && <Paragraph type="secondary">Legacy global assignment (not a workspace identification): {speciesName(specimen.legacy_species)}</Paragraph>}
       <EditVoucher specimen={specimen} onSaved={onSaved} onBusyChange={setBusy} />
       {specimen.gbif_occurrence_key && <ExternalTaxonomy specimen={specimen} />}
       {workspace ? <WorkspaceIdentification workspace={workspace} specimen={specimen} onSaved={onSaved} onBusyChange={setBusy} /> : <Paragraph>No workspace selected</Paragraph>}

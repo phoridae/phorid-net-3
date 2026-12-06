@@ -13,10 +13,9 @@
   transaction, reuses membership, and never removes the old species automatically
   after reassignment. Removing a species membership while identifications refer
   to it is rejected. Published and WIP species are both valid identifications.
-- The nullable `specimen_references.species_id` column is LEGACY. New specimen
-  workflows never write it; metadata PATCH rejects it. Legacy values remain
-  explicitly readable as legacy data, not a workspace fallback. They are not
-  copied into any workspace automatically. No schema changes or migration occur.
+- `specimen_references` stores voucher identity and metadata. The sole curated
+  identification is the current row for a voucher in a specific workspace.
+  A voucher can exist before any workspace identifies it.
 - GBIF/cache scientific and accepted names, GBIF Backbone keys, and COL XR keys
   are external reference data. Accepting an import suggestion explicitly records
   an interpretation only in the selected workspace. A GBIF refresh never writes
@@ -46,7 +45,7 @@
   observations, states, synthesis, publications, description/specimen links,
   evidence and provenance remain unchanged. Historical descriptions may disagree
   with any workspace's current identification. Species deletion is restricted by
-  workspace identifications and, transitionally, legacy specimen references.
+  workspace identifications and identification keys that reference its descriptions.
 - A specimen observation is an attributed assertion about an individual specimen.
   Multiple taxonomists may record different observations of the same specimen
   and character. Those competing assertions coexist with their own IDs,
@@ -129,8 +128,8 @@
 - The normal Specimens tab is workspace-scoped: it includes global vouchers
   having an identification row in `workspace_specimen_identifications` for the
   selected workspace. No `workspace_specimens` table exists and this working set
-  is interpretation, not ownership. Without a selected workspace the tab shows
-  instructions instead of the entire global registry. Search stays within the set.
+  is interpretation, not ownership. All Workbench sections require a valid
+  workspace selection. The normal specimen list searches within that workspace.
 - Add specimen searches and reuses the GLOBAL Phorid.net specimen registry,
   including vouchers not interpreted in the current workspace, alongside the
   local GBIF snapshot and explicit current-GBIF fallback. Existing vouchers are
@@ -160,6 +159,6 @@
   Omitting collection code on POST leaves it null; omitting it on PATCH preserves
   its existing value. Explicit null clears local identity metadata without changing identifications or evidence.
 - Character scoring belongs in the later Data Entry workflow, not Specimens.
-- Current API authorization is admin-wide. Workspace owner_uid and visibility
-  metadata do not enforce owner/collaborator editing rights. The Species UI
-  follows that server policy and does not use browser filtering as authorization.
+- Current API authorization is admin-wide. Workspace creation records the
+  authenticated Firebase UID as `owner_uid` and defaults `visibility` to
+  `private`. All taxonomy admins can access and edit workspaces.

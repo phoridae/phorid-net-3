@@ -37,7 +37,7 @@ function normalize(row, source) {
     collection_code: string(live ? row.collectionCode : row.collection_code),
     catalog_number: string(live ? row.catalogNumber : row.catalog_number),
     accepted_scientific_name: string(live ? col?.canonicalName || row.acceptedScientificName || row.species : row.accepted_scientific_name || row.species),
-    scientific_name: string(live ? row.species || row.scientificName : row.species || row.scientific_name),
+    scientific_name: string(live ? row.scientificName || row.species : row.scientific_name || row.species),
     genus: string(live ? col?.genericName || row.genus : row.genus),
     specific_epithet: string(live ? col?.specificEpithet || row.specificEpithet : row.specific_epithet),
     gbif_taxon_key: numericKey(live ? backbone?.key || row.speciesKey || (row.taxonRank === "SPECIES" ? row.taxonKey : null) : row.species_key || (row.taxon_rank === "SPECIES" ? row.taxon_key : null)),
@@ -55,7 +55,6 @@ function normalize(row, source) {
   if (parts && !col?.genericName && !col?.specificEpithet) {
     candidate.genus = parts[1];
     candidate.specific_epithet = parts[2];
-    candidate.scientific_name = binomial;
   }
   // Routine lookup surfaces specimen evidence, rather than unvouchered sightings.
   return voucherTypes.includes(candidate.basis_of_record) || candidate.catalog_number ? candidate : null;
@@ -119,10 +118,14 @@ async function searchLive(raw, options) {
   }
   const terms = q.toLowerCase().split(/\s+/).slice(0, 8);
   return rows.filter((row) => row.family === "Phoridae" && (!key || numericKey(row.key) === key))
-    .map((row) => normalize(row, "live_gbif")).filter(Boolean)
-    .filter((candidate) => key || terms.every((term) => [candidate.scientific_name, candidate.genus, candidate.specific_epithet,
-      candidate.institution_code, candidate.collection_code, candidate.catalog_number, candidate.recorded_by,
-      candidate.locality, candidate.country].some((field) => field?.toLowerCase().includes(term))))
+    .flatMap((row) => {
+      const candidate = normalize(row, "live_gbif");
+      if (!candidate) return [];
+      const fields = [candidate.scientific_name, candidate.accepted_scientific_name, string(row.species),
+        candidate.genus, candidate.specific_epithet, candidate.institution_code, candidate.collection_code,
+        candidate.catalog_number, candidate.recorded_by, candidate.locality, candidate.country];
+      return key || terms.every((term) => fields.some((field) => field?.toLowerCase().includes(term))) ? [candidate] : [];
+    })
     .sort((a, b) => Number(b.basis_of_record === "PRESERVED_SPECIMEN") - Number(a.basis_of_record === "PRESERVED_SPECIMEN"))
     .slice(0, 30);
 }

@@ -6,11 +6,11 @@ import useDebouncedSearch from "./useDebouncedSearch";
 
 const label = (species) => `${speciesName(species)} · ${species.species_status === "work_in_progress" ? "WIP" : "Published"}`;
 
-export default function SpeciesPicker({ value, onChange, initialSpecies, disabled, id, onSelected, ariaLabel = "Current species" }) {
+export default function SpeciesPicker({ value, onChange, initialSpecies, suggestedSpecies = [], disabled, id, onSelected, ariaLabel = "Current species" }) {
   const [query, setQuery] = useState("");
   const [chosen, setChosen] = useState(initialSpecies || null);
   const search = useDebouncedSearch(query, searchTaxonomySpecies, { minLength: 2 });
-  const options = new Map((search.data || []).map((species) => [species.id, species]));
+  const options = new Map([...suggestedSpecies, ...(search.data || [])].map((species) => [species.id, species]));
   if (initialSpecies) options.set(initialSpecies.id, initialSpecies);
   if (chosen) options.set(chosen.id, chosen);
   return <>

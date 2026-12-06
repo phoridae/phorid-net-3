@@ -7,10 +7,10 @@ import SpeciesManager from "../components/taxonomy/SpeciesManager";
 import CharacterManager from "../components/taxonomy/CharacterManager";
 import SpecimenManager from "../components/taxonomy/SpecimenManager";
 import { useAuth } from "../auth/AuthContext";
-import { fetchTaxonomyWorkspaces, fetchWorkspaceCharacters, fetchWorkspaceSpecies, searchTaxonomySpecimens, fetchWorkspaceSpecimens, fetchTaxonomySpecimen, putWorkspaceSpecimenIdentification, searchTaxonomySpecies } from "../utils/api/taxonomy";
+import { createTaxonomyWorkspace, fetchTaxonomyWorkspaces, fetchWorkspaceCharacters, fetchWorkspaceSpecies, searchTaxonomySpecimens, fetchWorkspaceSpecimens, fetchTaxonomySpecimen, putWorkspaceSpecimenIdentification, searchTaxonomySpecies, updateTaxonomyWorkspace } from "../utils/api/taxonomy";
 
 jest.mock("../auth/AuthContext", () => ({ useAuth: jest.fn() }));
-jest.mock("../utils/api/taxonomy", () => ({ fetchTaxonomyWorkspaces: jest.fn(), fetchWorkspaceSpecies: jest.fn(), fetchWorkspaceCharacters: jest.fn(), searchTaxonomySpecimens: jest.fn(), fetchWorkspaceSpecimens: jest.fn(), fetchTaxonomySpecimen: jest.fn(), putWorkspaceSpecimenIdentification: jest.fn(), searchTaxonomySpecies: jest.fn() }));
+jest.mock("../utils/api/taxonomy", () => ({ createTaxonomyWorkspace: jest.fn(), fetchTaxonomyWorkspaces: jest.fn(), fetchWorkspaceSpecies: jest.fn(), fetchWorkspaceCharacters: jest.fn(), searchTaxonomySpecimens: jest.fn(), fetchWorkspaceSpecimens: jest.fn(), fetchTaxonomySpecimen: jest.fn(), putWorkspaceSpecimenIdentification: jest.fn(), searchTaxonomySpecies: jest.fn(), updateTaxonomyWorkspace: jest.fn() }));
 
 const workspaces = [
   { id: "9007199254740993", name: "Canada revision", description: "Canadian research", visibility: "private", owner_uid: "another-researcher" },
@@ -47,13 +47,12 @@ function render(ui) {
 }
 
 beforeEach(() => {
+  jest.resetAllMocks();
   window.matchMedia = jest.fn().mockImplementation((query) => ({ matches: false, media: query, addListener: jest.fn(), removeListener: jest.fn(), addEventListener: jest.fn(), removeEventListener: jest.fn() }));
   initialPath = "/admin/taxonomy";
   sessionStorage.clear();
   useAuth.mockReturnValue({ user: { uid: "editor" }, authLoading: false });
-  fetchTaxonomyWorkspaces.mockReset();
   fetchTaxonomyWorkspaces.mockResolvedValue(workspaces);
-  fetchWorkspaceSpecies.mockReset();
   fetchWorkspaceSpecies.mockResolvedValue([]);
   fetchWorkspaceCharacters.mockResolvedValue([]);
   searchTaxonomySpecimens.mockResolvedValue([]);
@@ -62,8 +61,8 @@ beforeEach(() => {
 afterEach(() => jest.restoreAllMocks());
 
 async function chooseWorkspace(name) {
-  await waitFor(() => expect(screen.getByRole("combobox")).not.toBeDisabled());
-  fireEvent.mouseDown(screen.getByRole("combobox"));
+  await waitFor(() => expect(screen.getByRole("combobox", { name: "Workspace:" })).not.toBeDisabled());
+  fireEvent.mouseDown(screen.getByRole("combobox", { name: "Workspace:" }));
   fireEvent.click(await screen.findByText(name));
 }
 
@@ -83,11 +82,113 @@ test("loads workspaces and permits selection regardless of owner without exposin
   expect(sessionStorage.getItem("taxonomy-workspace:editor")).toBe("9007199254740993");
 });
 
-test("handles an empty list without an active selector", async () => {
+test("an empty database offers workspace creation and disables all six sections", async () => {
+  initialPath = "/admin/taxonomy/specimens";
   fetchTaxonomyWorkspaces.mockResolvedValue([]);
   render(<TaxonomyWorkbench />);
-  expect(await screen.findByText("No taxonomy workspaces are available yet.")).toBeInTheDocument();
+  expect(await screen.findByRole("heading", { name: "No workspaces yet" })).toBeInTheDocument();
+  expect(screen.getByText("Create your first workspace to begin curating taxonomy data.")).toBeInTheDocument();
   expect(screen.getByRole("combobox")).toBeDisabled();
+  expect(screen.getByRole("button", { name: "New workspace" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Edit workspace" })).not.toBeInTheDocument();
+  expect(screen.getAllByRole("tab")).toHaveLength(6);
+  for (const tab of screen.getAllByRole("tab")) expect(tab).toHaveAttribute("aria-disabled", "true");
+  expect(screen.queryByRole("button", { name: "Add specimen" })).not.toBeInTheDocument();
+  expect(fetchWorkspaceSpecimens).not.toHaveBeenCalled();
+});
+
+test("creating a workspace validates the name, refreshes the selector and opens the current section", async () => {
+  initialPath = "/admin/taxonomy/specimens";
+  const created = { id: "9007199254740994", name: "First workspace", description: "Research notes", visibility: "private", owner_uid: "editor" };
+  fetchTaxonomyWorkspaces.mockResolvedValueOnce([]).mockResolvedValueOnce([created]);
+  createTaxonomyWorkspace.mockResolvedValue(created);
+  render(<TaxonomyWorkbench />);
+  await screen.findByRole("heading", { name: "No workspaces yet" });
+  fireEvent.click(screen.getByRole("button", { name: "New workspace" }));
+  const dialog = within(await screen.findByRole("dialog", { name: "New workspace" }));
+  const create = dialog.getByRole("button", { name: "Create workspace" });
+  fireEvent.click(create);
+  expect(await dialog.findByText("Enter a workspace name.")).toBeInTheDocument();
+  fireEvent.change(dialog.getByRole("textbox", { name: "Name" }), { target: { value: "   " } });
+  fireEvent.click(create);
+  expect(await dialog.findByText("Enter a workspace name.")).toBeInTheDocument();
+  expect(createTaxonomyWorkspace).not.toHaveBeenCalled();
+  fireEvent.change(dialog.getByRole("textbox", { name: "Name" }), { target: { value: " First workspace " } });
+  fireEvent.change(dialog.getByRole("textbox", { name: "Description" }), { target: { value: "Research notes" } });
+  fireEvent.click(create);
+
+  expect(await screen.findByRole("heading", { name: "Specimens in First workspace" })).toBeInTheDocument();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(createTaxonomyWorkspace).toHaveBeenCalledWith({ name: created.name, description: created.description }, { signal: expect.any(AbortSignal) });
+  expect(fetchTaxonomyWorkspaces).toHaveBeenCalledTimes(2);
+  await waitFor(() => expect(fetchWorkspaceSpecimens).toHaveBeenCalledWith(created.id, "", expect.any(Object)));
+  const summary = screen.getByLabelText("Current workspace");
+  expect(summary).toHaveTextContent("First workspace");
+  expect(summary).toHaveTextContent("Research notes");
+  expect(summary).toHaveTextContent("Visibility: private");
+  expect(summary).toHaveTextContent("All taxonomy admins can access this workspace.");
+  for (const tab of screen.getAllByRole("tab")) expect(tab).not.toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(screen.getByRole("tab", { name: "Species" }));
+  expect(await screen.findByRole("heading", { name: "Species in this workspace" })).toBeInTheDocument();
+  expect(fetchWorkspaceSpecies).toHaveBeenCalledWith(created.id, expect.any(Object));
+  expect(sessionStorage.getItem("taxonomy-workspace:editor")).toBe(created.id);
+});
+
+test("workspace creation prevents duplicate submissions and keeps input available after a failure", async () => {
+  fetchTaxonomyWorkspaces.mockResolvedValue([]);
+  let reject;
+  createTaxonomyWorkspace.mockReturnValueOnce(new Promise((_, failure) => { reject = failure; }));
+  createTaxonomyWorkspace.mockRejectedValueOnce(new Error("Still unavailable"));
+  render(<TaxonomyWorkbench />);
+  await screen.findByRole("heading", { name: "No workspaces yet" });
+  fireEvent.click(screen.getByRole("button", { name: "New workspace" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  const name = dialog.getByRole("textbox", { name: "Name" });
+  const create = dialog.getByRole("button", { name: "Create workspace" });
+  fireEvent.change(name, { target: { value: "First workspace" } });
+  fireEvent.click(create);
+  fireEvent.click(create);
+  await waitFor(() => expect(name).toBeDisabled());
+  expect(dialog.getByRole("button", { name: /Create workspace/ })).toBeDisabled();
+  expect(createTaxonomyWorkspace).toHaveBeenCalledTimes(1);
+  expect(dialog.getByRole("button", { name: "Cancel" })).toBeDisabled();
+  reject(new Error("Database unavailable"));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("Database unavailable");
+  expect(name).toHaveValue("First workspace");
+  expect(name).toBeEnabled();
+  expect(fetchTaxonomyWorkspaces).toHaveBeenCalledTimes(1);
+  const retry = await dialog.findByRole("button", { name: "Create workspace" });
+  expect(retry).toBeEnabled();
+  fireEvent.click(retry);
+  expect(await dialog.findByText("Still unavailable")).toBeInTheDocument();
+  expect(createTaxonomyWorkspace).toHaveBeenCalledTimes(2);
+  expect(createTaxonomyWorkspace).toHaveBeenLastCalledWith({ name: "First workspace", description: null }, expect.any(Object));
+});
+
+test("editing refreshes the selected workspace name, description and available options", async () => {
+  sessionStorage.setItem("taxonomy-workspace:editor", workspaces[0].id);
+  const edited = { ...workspaces[0], name: "Canadian revision", description: "Updated notes" };
+  updateTaxonomyWorkspace.mockResolvedValue(edited);
+  fetchTaxonomyWorkspaces.mockResolvedValueOnce(workspaces)
+    .mockResolvedValueOnce([edited, { ...workspaces[1], name: "Refreshed USA revision" }]);
+  render(<TaxonomyWorkbench />);
+  await screen.findByLabelText("Current workspace");
+  fireEvent.click(screen.getByRole("button", { name: "Edit workspace" }));
+  const dialog = within(await screen.findByRole("dialog", { name: "Edit workspace" }));
+  const name = dialog.getByRole("textbox", { name: "Name" });
+  const description = dialog.getByRole("textbox", { name: "Description" });
+  expect(name).toHaveValue(workspaces[0].name);
+  expect(description).toHaveValue(workspaces[0].description);
+  fireEvent.change(name, { target: { value: edited.name } });
+  fireEvent.change(description, { target: { value: edited.description } });
+  fireEvent.click(dialog.getByRole("button", { name: "Save changes" }));
+  expect(await within(screen.getByLabelText("Current workspace")).findByText(edited.description)).toBeInTheDocument();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(updateTaxonomyWorkspace).toHaveBeenCalledWith(edited.id, { name: edited.name, description: edited.description }, { signal: expect.any(AbortSignal) });
+  expect(fetchTaxonomyWorkspaces).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole("combobox").closest(".ant-select")).toHaveTextContent(edited.name);
+  await chooseWorkspace("Refreshed USA revision");
+  expect(screen.getByLabelText("Current workspace")).toHaveTextContent("Refreshed USA revision");
 });
 
 test("shows errors and retries loading", async () => {
@@ -95,6 +196,7 @@ test("shows errors and retries loading", async () => {
   render(<TaxonomyWorkbench />);
   expect(await screen.findByRole("alert")).toHaveTextContent("Admin access required");
   expect(screen.getByRole("combobox")).toBeDisabled();
+  expect(screen.queryByRole("heading", { name: "No workspaces yet" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));
   await chooseWorkspace("USA revision");
   expect(screen.getByLabelText("Current workspace")).toHaveTextContent("No workspace description provided.");
@@ -110,6 +212,7 @@ test("restores valid selection on return, but removes IDs absent from the latest
   render(<TaxonomyWorkbench />);
   expect(await screen.findByText("Select a workspace to begin working with taxonomy data.")).toBeInTheDocument();
   expect(sessionStorage.getItem("taxonomy-workspace:editor")).toBeNull();
+  for (const tab of screen.getAllByRole("tab")) expect(tab).toHaveAttribute("aria-disabled", "true");
 });
 
 test("waits for Firebase auth and scopes stored selection to the current user", async () => {
@@ -139,16 +242,29 @@ test("aborts requests on unmount", async () => {
   expect(signal.aborted).toBe(true);
 });
 
-test("the base route defaults to Species; global Specimens remains available before workspace selection", async () => {
+test("the base route defaults to Species and every section requires workspace selection", async () => {
   render(<TaxonomyWorkbench />);
   expect(await screen.findByText("Select a workspace to begin working with taxonomy data.")).toBeInTheDocument();
   expect(screen.getByLabelText("Current path")).toHaveTextContent("/admin/taxonomy/species");
-  expect(screen.getByRole("tab", { name: "Species" })).toHaveAttribute("aria-disabled", "true");
-  expect(screen.getByRole("tab", { name: "Specimens" })).not.toHaveAttribute("aria-disabled", "true");
-  expect(screen.queryByRole("heading", { name: "Species" })).not.toBeInTheDocument();
+  for (const tab of screen.getAllByRole("tab")) expect(tab).toHaveAttribute("aria-disabled", "true");
+  expect(screen.queryByRole("heading", { name: "Species in this workspace" })).not.toBeInTheDocument();
+  expect(fetchWorkspaceSpecies).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("tab", { name: "Specimens" }));
+  expect(screen.getByLabelText("Current path")).toHaveTextContent("/admin/taxonomy/species");
   await chooseWorkspace("Canada revision");
   expect(screen.getByRole("tab", { name: "Species" })).toHaveAttribute("aria-selected", "true");
   expect(screen.getByRole("heading", { name: "Species in this workspace" })).toBeInTheDocument();
+});
+
+test.each(["species", "specimens", "characters", "data-entry", "descriptions", "keys"])("a direct %s link shows instructions when no workspace is selected", async (section) => {
+  initialPath = `/admin/taxonomy/${section}`;
+  render(<TaxonomyWorkbench />);
+  expect(await screen.findByText("Select a workspace to begin working with taxonomy data.")).toBeInTheDocument();
+  expect(screen.getByLabelText("Current path")).toHaveTextContent(initialPath);
+  expect(screen.queryByRole("button", { name: /^Add (species|specimen|character)$/ })).not.toBeInTheDocument();
+  expect(fetchWorkspaceSpecies).not.toHaveBeenCalled();
+  expect(fetchWorkspaceSpecimens).not.toHaveBeenCalled();
+  expect(fetchWorkspaceCharacters).not.toHaveBeenCalled();
 });
 
 test("section URLs and browser history stay in sync while sharing workspace state", async () => {
@@ -197,9 +313,9 @@ test("normal specimen list requires workspace selection and preserves its query 
   initialPath = "/admin/taxonomy/specimens";
   fetchWorkspaceSpecimens.mockResolvedValue([{ id: "17", specimen_label: "Global voucher", reference_type: "local" }]);
   render(<TaxonomyWorkbench />);
-  await screen.findByText(/Select a workspace to see specimens currently interpreted there/);
+  await screen.findByText("Select a workspace to begin working with taxonomy data.");
   expect(fetchWorkspaceSpecimens).not.toHaveBeenCalled();
-  expect(screen.getByLabelText("Search curated specimens")).toBeDisabled();
+  expect(screen.queryByLabelText("Search curated specimens")).not.toBeInTheDocument();
   await chooseWorkspace("Canada revision");
   await screen.findByText("Global voucher");
   fireEvent.change(screen.getByLabelText("Search curated specimens"), { target: { value: "USNM" } });

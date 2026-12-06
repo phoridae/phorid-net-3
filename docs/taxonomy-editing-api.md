@@ -10,7 +10,7 @@ products built from exact descriptions and their synthesized character observati
 
 | Method | Route | Body |
 | --- | --- | --- |
-| POST | `/workspaces` | `name` required; `description`, `owner_uid`, `visibility` optional |
+| POST | `/workspaces` | `name` required; `description` and `visibility` optional |
 | PATCH | `/workspaces/:id` | Any workspace fields above |
 | DELETE | `/workspaces/:id` | None |
 | POST | `/species` | `genus` required; `gbif_taxon_key`, `col_xr_taxon_key`, `specific_epithet`, `species_status`, `working_name`, `notes` optional |
@@ -43,15 +43,13 @@ precision; positive safe JSON integers are also accepted as input.
 
 Defaults and validation:
 
-- Workspace visibility and character visibility default to `private`; accepted
-  values are `private`, `shared`, `public`. Workspace `owner_uid`, character
-  `created_by_uid`, and description `prepared_by_uid` default to the caller UID.
-  Character `created_by_uid` cannot be supplied or changed through this API.
-  Explicit admin-supplied `owner_uid` and `prepared_by_uid` are intentionally
-  retained on create and PATCH, including null: these identify the workspace's
-  owner and the description's credited preparer, who may differ from the admin
-  making the request. They are attribution fields, not an audit of the caller.
-  Neither field affects authentication or grants access through these routes.
+- Workspace and character visibility default to `private`. The API accepts
+  `private`, `shared`, and `public`. Workspace `owner_uid` and character
+  `created_by_uid` are assigned from the verified Firebase UID at creation.
+  Supplying either field on its resource's POST or PATCH returns `400`.
+  Description `prepared_by_uid` defaults to the caller UID and accepts explicit
+  attribution, including null, on create and PATCH. Workspace access remains
+  admin-wide.
 - Species default to `published` and require a nonblank `specific_epithet`.
   `work_in_progress` species without a specific epithet require a nonblank
   `working_name`; a provisional epithet may also distinguish a WIP taxon. Creating a species
@@ -150,7 +148,7 @@ Specimen evidence endpoints:
 | GET | `/lookup/gbif/specimens?q=...&source=cache` | One fuzzy/exact lookup; `source=live_gbif` explicitly searches current GBIF |
 | POST | `/specimen-references/import` | `gbif_occurrence_key`; optional `workspace_id` with species ID or accepted suggestion |
 | POST | `/species/import` | `col_xr_taxon_key`; same species resolver/reuse transaction, without workspace membership |
-| GET | `/specimen-references/:id` | Global voucher, explicit legacy metadata, optional workspace identification |
+| GET | `/specimen-references/:id` | Global voucher with optional workspace identification and cached GBIF taxonomy |
 | PATCH | `/specimen-references/:id` | Supplied specimen fields only |
 | DELETE | `/specimen-references/:id` | `204`; description associations restrict deletion with `409` |
 | POST | `/descriptions/:id/specimens` | `specimen_reference_id` required; `reported_material_examined`, `directly_examined`, `notes` optional |
@@ -190,24 +188,25 @@ Publication IDs must exist when supplied; duplicate GBIF occurrence keys return
 specimen cascades its raw observations; a specimen still associated with a
 description cannot be deleted.
 
-A global specimen does not require a species. `specimen_references.species_id`
-remains a nullable LEGACY column; new writes must not assign it. Metadata PATCH
-rejects `species_id` with `400`. POST with a species ID but no workspace also
-returns `400` to prevent accidental global assignments. Existing legacy values
-are exposed as `legacy_species_id` and `legacy_species`; the original `species_id`
-and `species` response properties are deprecated aliases retained for old readers.
-They never represent or fall back into a selected workspace's identification.
-Description-detail and nested observation/provenance specimen reads retain these
-legacy aliases for compatibility. No legacy assignment is migrated automatically.
+A global specimen is a physical voucher. Curated species metadata appears
+under `workspace_identification.species` in contextual voucher responses.
+Registry search and detail return `workspace_identification: null` without a
+workspace or when that workspace has yet to identify the voucher. Cached
+GBIF names are available through `external_taxonomy`. Metadata PATCH rejects
+`species_id` with `400`. Creation and occurrence import require `workspace_id`
+when accepting a `species_id`.
 
 Workspace identification endpoints (all Firebase-admin authenticated):
 
 | Method | Path | Behavior |
 |---|---|---|
 | GET | `/workspaces/:workspaceId/specimens/:specimenId/identification` | Current row including nested species, or JSON null if unidentified; missing workspace/specimen is `404` |
-| PUT | Same path | Required `species_id`, optional nullable `notes`; returns current row with `200` |
+| GET | `/workspaces/:workspaceId/specimens/:specimenId/identification-suggestion` | Read-only proposal or alternatives for specimen reuse. Missing workspace or specimen returns `404`. |
+| PUT | `/workspaces/:workspaceId/specimens/:specimenId/identification` | Exactly one of `species_id` or `col_xr_taxon_key`, with optional nullable `notes`. Returns the current identification with `200`. |
 
-PUT validates workspace, global specimen, and published/WIP global species.
+PUT validates the workspace and global specimen. It accepts a published or WIP
+global species ID. An explicitly selected COL XR species key is revalidated
+against the accepted species and imported or reused in the same transaction.
 It locks the workspace and specimen, inserts or updates the single composite-key
 row, sets `identified_by_uid` from the authenticated Firebase UID, and ensures
 `workspace_species(workspace_id,species_id)` in the same transaction. Client-supplied
@@ -215,7 +214,7 @@ attribution is rejected. Omitted notes preserve an existing row's notes; explici
 null clears them. Updating retains creation time and advances update time. No
 history versions or automatic removal of previous species membership are created.
 Repeated PUT is safe; concurrent edits follow existing controlled `409` retry
-semantics. No DELETE identification route is provided in this transition.
+semantics.
 Removing workspace species membership while an identification uses it returns
 `409`. All existing admin-wide authorization conventions still apply.
 
@@ -248,10 +247,9 @@ For example, `POST /api/taxonomy/species` may receive:
 }
 ```
 
-The create response and species metadata in workspace species, descriptions,
-specimen references, provenance/evidence, and key candidates/filter results expose
-both identifiers as strings or null. This is an additive response field; existing
-GBIF names, values, validation, and filtering semantics are preserved.
+Both identifiers serialize as strings or null in species creation responses,
+workspace species and specimen identifications, description species, and key
+candidate/filter results.
 
 The two examination flags accept JSON booleans, default to false, and are
 independent. `reported_material_examined: true` means reported as material examined
@@ -305,11 +303,14 @@ route to establish membership. Neither replacement changes states, numeric value
 attribution, or evidence basis in either observation layer. Competing observations
 are never merged or auto-selected.
 
-`GET /descriptions/:id` preserves the existing response shape and adds:
+`GET /descriptions/:id` includes the description’s own `species` and its evidence.
 
 - Interpretation label/type, attribution, and string/null derivation ID.
-- On each `specimen_references` entry, deprecated legacy `species_id`/`species` and explicit `legacy_species_id`/`legacy_species`, boolean examination flags, existing
-  `association_notes`, and `material_examined_publications` with reporting provenance.
+- Each `specimen_references` entry contains voucher metadata, boolean examination
+  flags, `association_notes`, and `material_examined_publications` with reporting
+  provenance. Specimen references in description and raw observation responses
+  represent global evidence. The description’s species describes the taxon
+  interpreted by that description.
 - On each `character_observations` entry, `evidence_basis`, `publication_evidence`,
   and `specimen_evidence` arrays. Each linked specimen assertion retains its ID,
   values/states, character, specimen reference, basis, observer UID, attribution,
@@ -330,11 +331,8 @@ Removal rules and errors:
   workspaces, including observations and description evidence associations.
   Workspaces and reusable characters/evidence remain. A key referencing any
   affected description blocks deletion with `409` and rolls back the operation.
-  Legacy specimens assigned through `specimen_references.species_id` also
-  block deletion with `409` and a specific JSON error explaining that specimens
-  must be reassigned or deleted first. After that, the usual cascade/key-reference
-  rules apply. Workspace specimen identifications also restrict deletion. The API does not clear assignments or delete specimens to force a
-  species deletion, and it does not return raw MySQL/MariaDB FK errors.
+  Workspace specimen identifications referencing the species also block deletion
+  with `409` and a JSON error naming the relationship.
 - `DELETE /characters/:id` cascades character states and workspace character
   memberships. Existing character observations or key character selections
   restrict deletion and return `409`; those references are never removed to
@@ -497,40 +495,60 @@ Authorization remains the existing Firebase admin claim. Workspace owner_uid and
 currently curate any workspace; collaborator editing permissions remain a backend
 gap. No browser filtering is used or described as a security mechanism.
 
+The Workbench can create and edit workspace names and descriptions. Creation
+selects the new workspace and refreshes the workspace list. All six Workbench
+sections require a valid selection, including when opened by direct URL. The
+selection is stored per signed-in user and checked against the workspace list.
+
 The normal Specimens tab at `/admin/taxonomy/specimens` is headed **Specimens in
 [workspace name]**. It shows global vouchers currently interpreted in that
 workspace, not vouchers owned by it. Inclusion is inferred exclusively from a row
 in `workspace_specimen_identifications` for the selected workspace. There is no
 separate `workspace_specimens` table. A specimen imported in USA does not appear
 in Canada's normal list until Canada records its own identification. Switching
-workspace refreshes the list while preserving the search text. With no workspace,
-the page shows instructions and no global list; Add specimen remains available.
+workspaces refreshes the list while preserving the search text. Once a workspace
+is selected, **Add specimen** can search the global registry.
 
 `GET /workspaces/:workspaceId/specimens?q=...` is the normal list endpoint.
 Its SQL joins global `specimen_references` to the selected workspace's
 `workspace_specimen_identifications` and identified `species`. Search applies
 inside that set, matching voucher identity, labels, occurrence/record IDs and
-that workspace's scientific/working species name. It returns up to 30 rows with
-`workspace_identification`, nested species metadata, `observation_count`, and
-batched `external_taxonomy` from the local research snapshot. No per-voucher
+that workspace's scientific/working species name and cached GBIF names. Up to 30
+results include `workspace_identification` with nested species metadata,
+`observation_count`, and batched `external_taxonomy` from the local research snapshot. No per-voucher
 requests or live GBIF calls are made. Empty q lists recent identified vouchers;
 invalid q/IDs return `400`, missing workspaces `404`. Admin authentication applies.
 
 The Add specimen dialog searches the GLOBAL Phorid.net registry in parallel with
 the local GBIF snapshot; explicit current GBIF search and manual creation remain
-available. `GET /specimen-references/search?q=...&workspace_id=...` intentionally
-continues returning global registry results with selected-workspace annotation,
-including vouchers with no identification there. `GET /specimen-references/:id`
-with optional `workspace_id` provides the same annotation. Both validate context
-IDs, return explicit legacy data separately, and never use another workspace's
-interpretation as fallback. The global search's optional additional `species_id`
-filter still requires `workspace_id` for explicit future Data Entry queries.
-External scientific-name search is available through the GBIF finder.
+available. `GET /specimen-references/search?q=...&workspace_id=...` returns up to
+30 global registry matches, including vouchers with no identification in the
+selected workspace. Search matches institution and collection codes, catalog
+number, label, internal ID, occurrence key, and cached GBIF scientific and
+accepted names. With `workspace_id`, terms can also match that workspace's
+scientific or working species name. The optional `species_id` filter requires
+`workspace_id` and restricts results to identifications of that species in that
+workspace. `GET /specimen-references/:id` accepts the same optional workspace
+context for its identification. Registry search uses cached names when available
+and retains voucher and workspace matching during cache outages.
 
 Existing global results show **Already in Phorid.net**, their current-workspace
 status, and cached GBIF accepted name when available. **Use specimen in this
 workspace** opens that same global voucher's workspace interpretation editor.
-Saving calls the existing identification PUT, reuses the voucher, ensures species
+The editor preserves a current workspace identification. When the current
+workspace has no identification, the suggestion endpoint groups identifications
+from accessible workspaces by global species ID. One distinct species is
+preselected with its source workspace names. Multiple species are shown as
+alternatives with no preselection. If there are no workspace identifications,
+the endpoint resolves the GBIF occurrence from cache or live GBIF. It suggests a
+matched global species or a verified accepted COL XR species. The response has
+`source` (`workspace`, `conflict`, or `gbif`), `species` (null for a conflict), and
+`alternatives` with species and source workspace IDs and names. An external
+species awaiting import has no local `id`. The endpoint returns JSON null if the
+current workspace has an identification or there is no reliable suggestion.
+Researchers can override proposals and choose when to save.
+
+Saving calls the identification PUT, reuses the voucher, ensures species
 membership, and makes it appear in the normal workspace list. Existing identified
 results show **Already in this workspace** and offer **Open existing specimen**;
 opening does not write another voucher or identification. Cache/live hits for the
@@ -577,10 +595,9 @@ The transaction creates/reuses the global species, creates/reuses ONE global
 voucher by occurrence key, saves the chosen workspace interpretation and ensures
 membership. Any database failure rolls back all four changes. Retries reuse
 species/voucher/membership and update the single workspace identification. An
-explicit repeat import can update that selected workspace's interpretation; other
-workspaces and legacy assignments remain untouched. No refresh alone updates an
-interpretation. Import returns `200` with `{specimen, created}`; `created` describes
-the voucher. New specimen `species_id` remains null.
+explicit repeat import can update the selected workspace's interpretation.
+Refreshing GBIF reads only external taxonomy. Import returns `200` with
+`{specimen, created}`. The `created` flag describes whether the voucher was added.
 
 Manual `POST /specimen-references` uses `reference_type=local`, optional voucher
 fields, and optional `workspace_id` plus `species_id` and `identification_notes`.
@@ -604,33 +621,6 @@ names and relevant legacy GBIF/COL identifiers. These routes perform no curated
 writes. Lists batch their cache reads and never perform live GBIF calls; research
 cache outages do not hide global voucher records. External live changes never
 silently rewrite workspace identifications or global evidence.
-
-Legacy-column audit and eventual removal plan:
-
-- `taxonomyProvenance.withSpecimenSpecies` reads legacy IDs and species metadata
-  for backward-compatible global, observation and provenance responses.
-- `taxonomySpecimens.withSpecimenSummary` retains those explicit legacy fields
-  alongside the separate workspace identification.
-- `routes/taxonomy.js` description-detail specimen reads select the legacy column
-  and expose explicitly labelled legacy aliases. Description species itself is
-  still the historical interpretation, independent of specimen identification.
-- `routes/taxonomyEditing.js` global search retains the legacy species-name join;
-  species deletion retains the legacy-reference guard. Duplicate and metadata
-  responses retain legacy serialization. All new assignment writes are rejected
-  or routed to the new identification table.
-- The authoritative schema still contains the legacy column, index/foreign-key
-  relationship and dump values. Test fixtures deliberately seed a few historical
-  assignments to verify compatibility. The drawer labels them as legacy, with no
-  workspace fallback. There is no automatic backfill.
-
-For eventual removal: inventory remaining stored values and consumers, review
-provenance with researchers to associate only supported assignments with explicit
-workspaces, and leave uncertain legacy data archived/unassigned. Never copy every
-legacy assignment into every workspace. Migrate consumers to workspace APIs and
-remove deprecated wire aliases, the legacy search join, and deletion guard. After
-validation, backups and an agreed compatibility window, use a separate reviewed
-schema migration to drop the legacy FK/index/column. This task performs none of
-those schema or data migrations and builds no Data Entry or identification history.
 
 The Character Manager at `/admin/taxonomy/characters` uses the shared Workbench
 workspace context. Its table shows the selected global definitions, anatomical

@@ -27,6 +27,9 @@ export async function fetchTaxonomyWorkspaces({ signal } = {}) {
   return data;
 }
 
+export const createTaxonomyWorkspace = (body, options) => taxonomyRequest("/workspaces", { ...options, method: "POST", body });
+export const updateTaxonomyWorkspace = (id, body, options) => taxonomyRequest(`/workspaces/${encodeURIComponent(id)}`, { ...options, method: "PATCH", body });
+
 export const fetchWorkspaceSpecies = (id, options) => taxonomyRequest(`/workspaces/${encodeURIComponent(id)}/species`, options);
 export const searchTaxonomySpecies = (q, options) => taxonomyRequest(`/species/search?q=${encodeURIComponent(q)}`, options);
 export async function lookupTaxonomyTaxa(q, rank = "SPECIES", options) {
@@ -59,6 +62,7 @@ export const updateTaxonomySpecimen = (id, body) => taxonomyRequest(`/specimen-r
 export const importTaxonomySpecies = (colId) => taxonomyRequest("/species/import", { method: "POST", body: { col_xr_taxon_key: colId } });
 
 export const fetchWorkspaceSpecimenIdentification = (workspaceId, specimenId, options) => taxonomyRequest(`/workspaces/${encodeURIComponent(workspaceId)}/specimens/${encodeURIComponent(specimenId)}/identification`, options);
+export const fetchSpecimenIdentificationSuggestion = (workspaceId, specimenId, options) => taxonomyRequest(`/workspaces/${encodeURIComponent(workspaceId)}/specimens/${encodeURIComponent(specimenId)}/identification-suggestion`, options);
 export const putWorkspaceSpecimenIdentification = (workspaceId, specimenId, body) => taxonomyRequest(`/workspaces/${encodeURIComponent(workspaceId)}/specimens/${encodeURIComponent(specimenId)}/identification`, { method: "PUT", body });
 export const fetchSpecimenExternalTaxonomy = (id, source = "cache", options) => taxonomyRequest(`/specimen-references/${encodeURIComponent(id)}/external-taxonomy?source=${encodeURIComponent(source)}`, options);
 

@@ -2,6 +2,7 @@ import { auth } from "../../firebase";
 import { apiUrl } from "./config";
 import { addCharacterState, addWorkspaceCharacter, createCharacterWithStates, fetchCharacterUsage, fetchTaxonomyCharacter, fetchTaxonomyWorkspaces, fetchWorkspaceCharacters, importWorkspaceSpecies, removeCharacterState, removeWorkspaceCharacter, removeWorkspaceSpecies, searchTaxonomyCharacters, updateTaxonomyCharacter } from "./taxonomy";
 import { createTaxonomySpecimen, fetchTaxonomySpecimen, findSpecimenDuplicates, importTaxonomySpecimen, importTaxonomySpecies, lookupGbifSpecimens, searchTaxonomySpecimens, updateTaxonomySpecimen, fetchWorkspaceSpecimens, fetchWorkspaceSpecimenIdentification, putWorkspaceSpecimenIdentification, fetchSpecimenExternalTaxonomy } from "./taxonomy";
+import { createTaxonomyWorkspace, fetchSpecimenIdentificationSuggestion, updateTaxonomyWorkspace } from "./taxonomy";
 
 jest.mock("../../firebase", () => ({ auth: { currentUser: null } }));
 const originalFetch = global.fetch;
@@ -41,6 +42,22 @@ test("handles malformed/error responses without displaying server HTML", async (
   await expect(fetchTaxonomyWorkspaces()).rejects.toThrow("Could not load taxonomy workspaces");
   fetch.mockResolvedValueOnce({ ok: true, json: async () => ({ unexpected: true }) });
   await expect(fetchTaxonomyWorkspaces()).rejects.toThrow("unexpected response");
+});
+
+test("creates and edits workspace metadata with Firebase authentication and exact workspace IDs", async () => {
+  const controller = new AbortController();
+  const id = "9007199254740993";
+  const create = { name: "Revision", description: null };
+  const edit = { name: "Revised", description: "Field notes" };
+  const created = { ...create, id, owner_uid: "editor", visibility: "private" };
+  const updated = { ...created, ...edit };
+  fetch.mockResolvedValueOnce({ ok: true, status: 201, json: async () => created });
+  fetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => updated });
+  await expect(createTaxonomyWorkspace(create, { signal: controller.signal })).resolves.toEqual(created);
+  await expect(updateTaxonomyWorkspace(id, edit, { signal: controller.signal })).resolves.toEqual(updated);
+  const options = { headers: { Authorization: "Bearer firebase-token", "Content-Type": "application/json" }, signal: controller.signal };
+  expect(fetch).toHaveBeenNthCalledWith(1, apiUrl("/api/taxonomy/workspaces"), { ...options, method: "POST", body: JSON.stringify(create) });
+  expect(fetch).toHaveBeenNthCalledWith(2, apiUrl(`/api/taxonomy/workspaces/${id}`), { ...options, method: "PATCH", body: JSON.stringify(edit) });
 });
 
 test("imports only the selected COL ID using JSON and a Firebase bearer token", async () => {
@@ -120,6 +137,7 @@ test.each([
   [() => fetchWorkspaceSpecimens("2", "LACM"), "/workspaces/2/specimens?q=LACM", "GET"],
   [() => lookupGbifSpecimens("LACM", "cache", { workspaceId: "2" }), "/lookup/gbif/specimens?q=LACM&source=cache&workspace_id=2", "GET"],
   [() => fetchWorkspaceSpecimenIdentification("2", "17"), "/workspaces/2/specimens/17/identification", "GET"],
+  [() => fetchSpecimenIdentificationSuggestion("2", "17"), "/workspaces/2/specimens/17/identification-suggestion", "GET"],
   [() => putWorkspaceSpecimenIdentification("2", "17", { species_id: "9", notes: "WIP interpretation" }), "/workspaces/2/specimens/17/identification", "PUT"],
   [() => searchTaxonomySpecimens("LACM", { workspaceId: "2" }), "/specimen-references/search?q=LACM&workspace_id=2", "GET"],
   [() => fetchTaxonomySpecimen("17", { workspaceId: "2" }), "/specimen-references/17?workspace_id=2", "GET"],

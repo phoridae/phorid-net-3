@@ -1,77 +1,76 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Card, Empty, Select, Spin, Tabs, Tag, Typography } from "antd";
 import { Outlet, useMatch, useNavigate } from "react-router-dom";
 import { taxonomySections } from "../components/taxonomy/TaxonomySection";
+import WorkspaceEditor from "../components/taxonomy/WorkspaceEditor";
 import { useAuth } from "../auth/AuthContext";
 import { fetchTaxonomyWorkspaces } from "../utils/api/taxonomy";
 
 const { Title, Paragraph } = Typography;
 
 export default function TaxonomyWorkbench() {
+  const { user, authLoading } = useAuth();
+  const uid = authLoading ? null : user?.uid;
+  return <Workbench key={uid || ""} uid={uid} authLoading={authLoading} />;
+}
+
+function Workbench({ uid, authLoading }) {
   const navigate = useNavigate();
   const sectionMatch = useMatch("/admin/taxonomy/:section/*");
   const activeSection = sectionMatch?.params.section || "species";
-  const { user, authLoading } = useAuth();
-  const uid = user?.uid;
-  const [workspaces, setWorkspaces] = useState([]);
-  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [reload, setReload] = useState(0);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    let active = true;
-    setWorkspaces([]);
-    setSelectedWorkspaceId(null);
-    setError("");
-    setLoading(true);
-
-    if (authLoading) return () => controller.abort();
-    if (!uid) {
-      setError("You must be signed in.");
-      setLoading(false);
-      return () => controller.abort();
+  const [workspaces, setWorkspaces] = useState(null);
+  const storageKey = uid ? `taxonomy-workspace:${uid}` : null;
+  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState(() => {
+    try {
+      return storageKey ? sessionStorage.getItem(storageKey) : null;
+    } catch {
+      return null;
     }
+  });
+  const [error, setError] = useState("");
+  const [editor, setEditor] = useState(null);
+  const listRequest = useRef(null);
+  const currentWorkspace = workspaces?.find((workspace) => workspace.id === selectedWorkspaceId);
+  const loading = authLoading || (uid && workspaces === null && !error);
 
-    async function loadWorkspaces() {
-      try {
-        const available = await fetchTaxonomyWorkspaces({ signal: controller.signal });
-        if (!active) return;
-        setWorkspaces(available);
-        try {
-          const savedId = sessionStorage.getItem(`taxonomy-workspace:${uid}`);
-          if (available.some((workspace) => workspace.id === savedId)) {
-            setSelectedWorkspaceId(savedId);
-          } else {
-            sessionStorage.removeItem(`taxonomy-workspace:${uid}`);
-          }
-        } catch {
-          // Page state still works when browser storage is unavailable.
-        }
-      } catch (err) {
-        if (active && err.name !== "AbortError") setError(err.message || "Could not load taxonomy workspaces.");
-      } finally {
-        if (active) setLoading(false);
+  const loadWorkspaces = useCallback(async () => {
+    listRequest.current?.abort();
+    const controller = new AbortController();
+    listRequest.current = controller;
+    setError("");
+    try {
+      const available = await fetchTaxonomyWorkspaces({ signal: controller.signal });
+      if (!controller.signal.aborted) setWorkspaces(available);
+    } catch (failure) {
+      if (!controller.signal.aborted) {
+        setError(failure.message || "Could not load taxonomy workspaces.");
       }
     }
-    loadWorkspaces();
-    return () => {
-      active = false;
-      controller.abort();
-    };
-  }, [uid, authLoading, reload]);
+  }, []);
 
-  function selectWorkspace(workspaceId) {
-    setSelectedWorkspaceId(workspaceId);
+  useEffect(() => {
+    if (!uid) return;
+    loadWorkspaces();
+    return () => listRequest.current?.abort();
+  }, [uid, loadWorkspaces]);
+
+  useEffect(() => {
+    if (!storageKey || workspaces === null) return;
+    if (selectedWorkspaceId && !currentWorkspace) setSelectedWorkspaceId(null);
     try {
-      sessionStorage.setItem(`taxonomy-workspace:${uid}`, workspaceId);
+      if (currentWorkspace) sessionStorage.setItem(storageKey, currentWorkspace.id);
+      else sessionStorage.removeItem(storageKey);
     } catch {
       // Selection does not depend on persistence being available.
     }
-  }
+  }, [storageKey, workspaces, selectedWorkspaceId, currentWorkspace]);
 
-  const currentWorkspace = workspaces.find((workspace) => workspace.id === selectedWorkspaceId);
+  function saveWorkspace(workspace) {
+    setEditor(null);
+    setWorkspaces((available) => [...(available || []).filter((item) => item.id !== workspace.id), workspace]);
+    setSelectedWorkspaceId(workspace.id);
+    loadWorkspaces();
+  }
 
   return (
     <div
@@ -95,47 +94,60 @@ export default function TaxonomyWorkbench() {
               style={{ width: "100%", maxWidth: 420 }}
               placeholder="Select a workspace"
               value={currentWorkspace?.id}
-              onChange={selectWorkspace}
-              loading={loading}
-              disabled={loading || !!error || workspaces.length === 0}
+              onChange={setSelectedWorkspaceId}
+              loading={!!loading}
+              disabled={!workspaces?.length}
               showSearch
               optionFilterProp="label"
-              options={workspaces.map((workspace) => ({ value: workspace.id, label: workspace.name }))}
+              options={workspaces?.map((workspace) => ({ value: workspace.id, label: workspace.name }))}
             />
+            <Button type="primary" disabled={!uid} onClick={() => setEditor({ workspace: null })}>New workspace</Button>
+            {currentWorkspace && <Button onClick={() => setEditor({ workspace: currentWorkspace })}>Edit workspace</Button>}
           </div>
 
-          {loading ? (
-            <div role="status"><Spin size="small" /> Loading workspaces…</div>
-          ) : error ? (
-            <Alert
-              type="error"
-              showIcon
-              message="Unable to load workspaces"
-              description={error}
-              action={<Button onClick={() => setReload((value) => value + 1)}>Retry</Button>}
-            />
-          ) : workspaces.length === 0 ? (
-            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="No taxonomy workspaces are available yet." />
-          ) : currentWorkspace ? (
+          {currentWorkspace && (
             <div aria-label="Current workspace">
               <Title level={4}>{currentWorkspace.name}</Title>
               <Paragraph>{currentWorkspace.description || "No workspace description provided."}</Paragraph>
               <Paragraph>Visibility: <Tag>{currentWorkspace.visibility}</Tag></Paragraph>
+              <Typography.Text type="secondary">All taxonomy admins can access this workspace.</Typography.Text>
             </div>
-          ) : (
-            <Paragraph>Select a workspace to begin working with taxonomy data.</Paragraph>
           )}
         </Card>
+        {!sectionMatch && <Outlet />}
         <Tabs
             type="card"
             style={{ marginTop: 24 }}
             activeKey={activeSection}
             onChange={(section) => navigate(`/admin/taxonomy/${section}`)}
             items={taxonomySections.map(({ key, label }) => ({
-              key, label, disabled: !currentWorkspace && key !== "specimens",
-              children: key === activeSection ? <Outlet context={{ currentWorkspace: currentWorkspace || null }} /> : null,
+              key, label, disabled: !currentWorkspace,
+              children: key === activeSection && currentWorkspace ? <Outlet context={{ currentWorkspace }} /> : null,
             }))}
         />
+        {loading ? (
+          <Card><div role="status"><Spin size="small" /> Loading workspaces…</div></Card>
+        ) : !uid ? (
+          <Alert type="error" showIcon message="You must be signed in." />
+        ) : error ? (
+          <Alert
+            type="error"
+            showIcon
+            message={workspaces ? "Unable to refresh workspaces" : "Unable to load workspaces"}
+            description={error}
+            action={<Button onClick={loadWorkspaces}>Retry</Button>}
+          />
+        ) : workspaces?.length === 0 ? (
+          <Card>
+            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={false}>
+              <Title level={4}>No workspaces yet</Title>
+              <Paragraph>Create your first workspace to begin curating taxonomy data.</Paragraph>
+            </Empty>
+          </Card>
+        ) : !currentWorkspace && (
+          <Card><Paragraph>Select a workspace to begin working with taxonomy data.</Paragraph></Card>
+        )}
+        {editor && <WorkspaceEditor workspace={editor.workspace} onClose={() => setEditor(null)} onSaved={saveWorkspace} />}
       </div>
     </div>
   );

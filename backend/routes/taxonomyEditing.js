@@ -2,11 +2,11 @@ const { normalizeSpecimenIdentity } = require("../../frontend/src/utils/specimen
 const express = require("express");
 const pool = require("../dbTaxonomy");
 const requireAdmin = require("../middleware/requireAdmin");
-const { specimenObservations, withSpecimenSpecies } = require("../services/taxonomyProvenance");
+const { specimenObservations } = require("../services/taxonomyProvenance");
 const gbifTaxonomy = require("../services/gbifTaxonomy");
 const { charactersWithStates } = require("../services/taxonomyCharacters");
 const gbifSpecimens = require("../services/gbifSpecimens");
-const { withSpecimenSummary, annotateCandidates } = require("../services/taxonomySpecimens");
+const { withSpecimenSummary, resolveGbifIdentification, searchSpecimens, serializeSpecimen, suggestSpecimenIdentification } = require("../services/taxonomySpecimens");
 
 const router = express.Router();
 router.use(requireAdmin);
@@ -45,7 +45,7 @@ const order = (value) => {
   return value;
 };
 const visibility = choice(["private", "shared", "public"]);
-const workspaceFields = { name: text(255, false), description: text(65535), owner_uid: text(128), visibility };
+const workspaceFields = { name: text(255, false), description: text(65535), visibility };
 const speciesFields = {
   col_xr_taxon_key: text(64),
   gbif_taxon_key: (v) => v === null ? null : identifier(v), genus: text(128, false),
@@ -146,10 +146,6 @@ for (const [resource, table, conflictMessage] of [
 ]) {
   router.delete(`/${resource}/:id`, mutation(async (req, db) => {
     await find(db, table, req.params.id);
-    if (resource === "species") {
-      await conflictIf(db, "SELECT id FROM specimen_references WHERE species_id = ? LIMIT 1 FOR UPDATE", [req.params.id],
-        "Cannot delete species: legacy specimens are currently assigned to it; review those legacy references first");
-    }
     if (resource === "species") await conflictIf(db, "SELECT specimen_reference_id FROM workspace_specimen_identifications WHERE species_id = ? LIMIT 1 FOR UPDATE", [req.params.id], "Cannot delete species: workspace specimen identifications reference it");
     await db.query(`DELETE FROM ${table} WHERE id = ?`, [req.params.id]);
   }, 204, conflictMessage));
@@ -157,7 +153,7 @@ for (const [resource, table, conflictMessage] of [
 
 router.post("/workspaces", mutation(async (req, db) => {
   const values = body(req, workspaceFields, ["name"]);
-  return insert(db, "workspaces", { owner_uid: req.user.uid, ...values });
+  return insert(db, "workspaces", { ...values, owner_uid: req.user.uid });
 }, 201));
 router.patch("/workspaces/:id", mutation(async (req, db) => {
   const values = body(req, workspaceFields);
@@ -430,51 +426,26 @@ const specimenFields = {
 async function validatePublication(db, publicationId) {
   if (publicationId != null) await find(db, "publications", publicationId);
 }
-// Static search paths precede /:id because this router also serves specimen details.
-router.get("/specimen-references/search", async (req, res, next) => {
-  try {
-    const q = req.query.q ?? "";
-    if (typeof q !== "string" || q.length > 200) fail(400, "q must be text of at most 200 characters");
-    const workspaceId = req.query.workspace_id == null ? null : identifier(req.query.workspace_id);
-    if (workspaceId && !(await rows(pool, "SELECT id FROM workspaces WHERE id = ?", [workspaceId])).length) fail(404, "Workspace not found");
-    const speciesId = req.query.species_id == null ? null : identifier(req.query.species_id);
-    if (speciesId && !workspaceId) fail(400, "species_id filtering requires workspace_id");
-    const fields = ["CAST(sr.id AS CHAR)", "sr.institution_code", "sr.collection_code", "sr.catalog_number", "sr.specimen_label", "CAST(sr.gbif_occurrence_key AS CHAR)", "s.genus", "s.specific_epithet", "s.working_name"];
-    const terms = q.trim().split(/\s+/).filter(Boolean).slice(0, 8);
-    const conditions = terms.map(() => `(${fields.map((field) => `${field} LIKE ? ESCAPE '!'`).join(" OR ")})`);
-    const params = terms.flatMap((term) => fields.map(() => `%${term.replace(/[!%_]/g, "!$&")}%`));
-    if (speciesId) { conditions.push("EXISTS (SELECT 1 FROM workspace_specimen_identifications wi WHERE wi.specimen_reference_id = sr.id AND wi.workspace_id = ? AND wi.species_id = ?)"); params.push(workspaceId, speciesId); }
-    const specimens = await rows(pool, `SELECT sr.*, (SELECT COUNT(*) FROM specimen_observations so WHERE so.specimen_reference_id = sr.id) AS observation_count
-      FROM specimen_references sr LEFT JOIN species s ON s.id = sr.species_id
-      ${conditions.length ? `WHERE ${conditions.join(" AND ")}` : ""}
-      ORDER BY CASE WHEN CAST(sr.id AS CHAR) = ? OR CAST(sr.gbif_occurrence_key AS CHAR) = ? THEN 1 ELSE 0 END DESC, sr.id DESC LIMIT 30`, [...params, q.trim(), q.trim()]);
-    res.json(await withSpecimenSummary(pool, specimens, workspaceId));
-  } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
-    next(error);
-  }
-});
-// The normal workspace view includes only global vouchers interpreted here.
-// Global registry search above intentionally remains unfiltered for Add specimen.
-router.get("/workspaces/:workspaceId/specimens", async (req, res, next) => {
-  try {
-    const workspaceId = req.params.workspaceId;
-    if (!(await rows(pool, "SELECT id FROM workspaces WHERE id = ?", [workspaceId])).length) fail(404, "Workspace not found");
-    const q = req.query.q ?? "";
-    if (typeof q !== "string" || q.length > 200) fail(400, "q must be text of at most 200 characters");
-    const fields = ["CAST(sr.id AS CHAR)", "sr.institution_code", "sr.collection_code", "sr.catalog_number", "sr.specimen_label", "CAST(sr.gbif_occurrence_key AS CHAR)", "s.genus", "s.specific_epithet", "s.working_name"];
-    const terms = q.trim().split(/\s+/).filter(Boolean).slice(0, 8);
-    const conditions = terms.map(() => `(${fields.map((field) => `${field} LIKE ? ESCAPE '!'`).join(" OR ")})`);
-    const params = terms.flatMap((term) => fields.map(() => `%${term.replace(/[!%_]/g, "!$&")}%`));
-    const specimens = await rows(pool, `SELECT sr.*, (SELECT COUNT(*) FROM specimen_observations so WHERE so.specimen_reference_id = sr.id) AS observation_count
-      FROM specimen_references sr
-      JOIN workspace_specimen_identifications wi ON wi.specimen_reference_id = sr.id AND wi.workspace_id = ?
-      JOIN species s ON s.id = wi.species_id
-      ${conditions.length ? `WHERE ${conditions.join(" AND ")}` : ""}
-      ORDER BY CASE WHEN CAST(sr.id AS CHAR) = ? OR CAST(sr.gbif_occurrence_key AS CHAR) = ? THEN 1 ELSE 0 END DESC, sr.id DESC LIMIT 30`, [workspaceId, ...params, q.trim(), q.trim()]);
-    res.json(await withSpecimenSummary(pool, specimens, workspaceId));
-  } catch (error) { if (error.status) return res.status(error.status).json({ error: error.message }); next(error); }
-});
+function specimenSearch(workspaceOnly) {
+  return async (req, res, next) => {
+    try {
+      const q = req.query.q ?? "";
+      if (typeof q !== "string" || q.length > 200) fail(400, "q must be text of at most 200 characters");
+      const requestedWorkspace = req.params.workspaceId ?? req.query.workspace_id;
+      const workspaceId = requestedWorkspace == null ? null : identifier(requestedWorkspace);
+      if (workspaceId && !(await rows(pool, "SELECT id FROM workspaces WHERE id = ?", [workspaceId])).length) fail(404, "Workspace not found");
+      const speciesId = workspaceOnly || req.query.species_id == null ? null : identifier(req.query.species_id);
+      if (speciesId && !workspaceId) fail(400, "species_id filtering requires workspace_id");
+      res.json(await searchSpecimens(pool, q.trim(), { workspaceId, speciesId, workspaceOnly }));
+    } catch (error) {
+      if (error.status) return res.status(error.status).json({ error: error.message });
+      next(error);
+    }
+  };
+}
+// Global registry search includes reusable vouchers without an identification in the selected workspace.
+router.get("/specimen-references/search", specimenSearch(false));
+router.get("/workspaces/:workspaceId/specimens", specimenSearch(true));
 router.get("/specimen-references/duplicates", async (req, res, next) => {
   try {
     const identity = normalizeSpecimenIdentity({
@@ -492,7 +463,7 @@ router.get("/specimen-references/duplicates", async (req, res, next) => {
     }
     const specimens = await rows(pool, `SELECT * FROM specimen_references ${conditions.length ? `WHERE ${conditions.join(" AND ")}` : ""} ORDER BY id`, params);
     const matches = specimens.filter((row) => normalizeSpecimenIdentity(row).catalog_number?.toLowerCase() === identity.catalog_number?.toLowerCase()).slice(0, 30);
-    res.json(await withSpecimenSpecies(pool, matches));
+    res.json(matches.map(serializeSpecimen));
   } catch (error) {
     if (error.status) return res.status(error.status).json({ error: error.message });
     next(error);
@@ -500,10 +471,11 @@ router.get("/specimen-references/duplicates", async (req, res, next) => {
 });
 // Identification is separate from voucher metadata. Serialize writes by locking
 // the workspace, then the global specimen; membership and identification commit together.
-async function identifySpecimen(db, workspaceId, specimenId, speciesId, notes, uid) {
+async function identifySpecimen(db, workspaceId, specimenId, speciesId, notes, uid, resolvedSpecies) {
   await find(db, "workspaces", workspaceId);
   await find(db, "specimen_references", specimenId);
-  await find(db, "species", speciesId);
+  if (resolvedSpecies) speciesId = (await reuseOrCreateSpecies(db, resolvedSpecies)).species.id;
+  else await find(db, "species", speciesId);
   const params = [workspaceId, speciesId];
   if (!(await rows(db, "SELECT species_id FROM workspace_species WHERE workspace_id = ? AND species_id = ? FOR UPDATE", params)).length) {
     await db.query("INSERT INTO workspace_species (workspace_id, species_id) VALUES (?, ?)", params);
@@ -521,14 +493,32 @@ router.get("/workspaces/:workspaceId/specimens/:specimenId/identification", asyn
     res.json((await withSpecimenSummary(pool, [specimen], req.params.workspaceId, { includeExternal: false }))[0].workspace_identification);
   } catch (error) { if (error.status) return res.status(error.status).json({ error: error.message }); next(error); }
 });
-router.put("/workspaces/:workspaceId/specimens/:specimenId/identification", mutation(async (req, db) => {
-  const values = body(req, { species_id: identifier, notes: text(65535) }, ["species_id"]);
-  return identifySpecimen(db, req.params.workspaceId, req.params.specimenId, values.species_id, values.notes, req.user.uid);
+router.get("/workspaces/:workspaceId/specimens/:specimenId/identification-suggestion", async (req, res, next) => {
+  try {
+    const { workspaceId, specimenId } = req.params;
+    if (!(await rows(pool, "SELECT id FROM workspaces WHERE id = ?", [workspaceId])).length) fail(404, "Workspace not found");
+    const [specimen] = await rows(pool, "SELECT id, gbif_occurrence_key FROM specimen_references WHERE id = ?", [specimenId]);
+    if (!specimen) fail(404, "Specimen not found");
+    res.json(await suggestSpecimenIdentification(pool, specimen, workspaceId));
+  } catch (error) { if (error.status) return res.status(error.status).json({ error: error.message }); next(error); }
+});
+router.put("/workspaces/:workspaceId/specimens/:specimenId/identification", async (req, res, next) => {
+  try {
+    const values = body(req, { species_id: identifier, col_xr_taxon_key: text(64, false), notes: text(65535) });
+    if (!!values.species_id === !!values.col_xr_taxon_key) fail(400, "Choose either species_id or col_xr_taxon_key");
+    // Revalidate the exact accepted species before taking taxonomy database locks.
+    const resolvedSpecies = values.col_xr_taxon_key ? await gbifTaxonomy.resolveSpecies(values.col_xr_taxon_key) : null;
+    req.identification = { ...values, resolvedSpecies };
+    next();
+  } catch (error) { if (error.status) return res.status(error.status).json({ error: error.message }); next(error); }
+}, mutation(async (req, db) => {
+  const { species_id, notes, resolvedSpecies } = req.identification;
+  return identifySpecimen(db, req.params.workspaceId, req.params.specimenId, species_id, notes, req.user.uid, resolvedSpecies);
 }));
 
 const creationFields = { ...specimenFields, workspace_id: identifier, species_id: identifier, identification_notes: text(65535) };
 function checkAssignment(values) {
-  if (values.species_id && !values.workspace_id) fail(400, "species_id requires workspace_id; global specimen assignments are legacy and read-only");
+  if (values.species_id && !values.workspace_id) fail(400, "species_id requires workspace_id");
   if (values.identification_notes != null && !values.workspace_id) fail(400, "identification_notes requires workspace_id");
 }
 router.post("/specimen-references/import", async (req, res, next) => {
@@ -542,18 +532,10 @@ router.post("/specimen-references/import", async (req, res, next) => {
     const [existing] = await rows(pool, "SELECT * FROM specimen_references WHERE gbif_occurrence_key = ?", [values.gbif_occurrence_key]);
     const candidate = !existing || values.accept_gbif_identification ? await gbifSpecimens.resolveOccurrence(values.gbif_occurrence_key) : null;
     if (values.accept_gbif_identification) {
-      const [annotated] = await annotateCandidates(pool, [candidate]);
-      if (annotated.species_suggestion) values.species_id = annotated.species_suggestion.id;
-      else {
-        let colId = candidate.col_xr_taxon_key;
-        if (!colId) {
-          const name = candidate.genus && candidate.specific_epithet ? `${candidate.genus} ${candidate.specific_epithet}` : null;
-          const matches = name ? (await gbifTaxonomy.search(name, "SPECIES")).filter((taxon) => taxon.importable && `${taxon.genus} ${taxon.specific_epithet}`.toLowerCase() === name.toLowerCase()) : [];
-          if (matches.length !== 1) fail(409, "No unambiguous accepted GBIF/COL species suggestion; select a global species");
-          colId = matches[0].col_xr_taxon_key;
-        }
-        req.resolvedSpecies = await gbifTaxonomy.resolveSpecies(colId);
-      }
+      const species = await resolveGbifIdentification(pool, candidate);
+      if (!species) fail(409, "No unambiguous accepted GBIF/COL species suggestion; select a global species");
+      if (species.id) values.species_id = species.id;
+      else req.resolvedSpecies = species;
     }
     if (values.workspace_id && !values.species_id && !req.resolvedSpecies) fail(400, "Choose a workspace identification or omit workspace_id");
     req.importValues = values; req.importCandidate = candidate;
@@ -620,7 +602,7 @@ router.patch("/specimen-references/:id", mutation(async (req, db) => {
   }
   if (["institution_code", "collection_code", "catalog_number"].some((field) => Object.hasOwn(values, field))) Object.assign(values, normalizeSpecimenIdentity({ ...existing, ...values }));
   await validatePublication(db, values.publication_id);
-  return (await withSpecimenSpecies(db, [await update(db, "specimen_references", req.params.id, values)]))[0];
+  return serializeSpecimen(await update(db, "specimen_references", req.params.id, values));
 }));
 router.delete("/specimen-references/:id", mutation(async (req, db) => {
   await find(db, "specimen_references", req.params.id);

@@ -4,8 +4,8 @@ import sqlite3
 import sys
 
 # Read only DDL from the authoritative schema; never load production dump data.
-# SQLite adapts types/locking but preserves actual columns, enums, defaults,
-# composite unique keys, and FK actions (including competing interpretations).
+# SQLite adapts types/locking and preserves enums, defaults, composite unique
+# keys and FK actions. Vouchers use the final schema without a species column.
 import re
 from pathlib import Path
 
@@ -18,6 +18,8 @@ for table, definition in re.findall(r'CREATE TABLE `(\w+)` \(\n([\s\S]*?)\n\)', 
     for line in definition.strip().splitlines():
         column = line.strip().rstrip(',')
         name = re.match(r'`(\w+)`', column).group(1)
+        if table == 'specimen_references' and name == 'species_id':
+            continue
         enum = re.search(r"enum\(([^)]+)\)", column)
         column = re.sub(r'enum\([^)]+\)', 'TEXT', column)
         column = re.sub(r'bigint\(\d+\) UNSIGNED', 'INTEGER', column)
@@ -36,6 +38,8 @@ for table, definition in re.findall(r'CREATE TABLE `(\w+)` \(\n([\s\S]*?)\n\)', 
     for unique in re.findall(r'ADD UNIQUE KEY `[^`]+` (\([^)]+\))', alters):
         columns.append('UNIQUE ' + unique)
     for foreign in re.findall(r'FOREIGN KEY \([^)]+\) REFERENCES `[^`]+` \([^)]+\)(?: ON DELETE (?:CASCADE|SET NULL))?', alters):
+        if table == 'specimen_references' and foreign.startswith('FOREIGN KEY (`species_id`)'):
+            continue
         columns.append(foreign)
     statements.append('CREATE TABLE `' + table + '` (' + ',\n'.join(columns) + ');')
 
@@ -53,7 +57,8 @@ for line in cache_definition.splitlines():
     cache_columns.append(column)
 statements.append('CREATE TABLE gbif_occurrence_phoridae (' + ',\n'.join(cache_columns) + ');')
 
-SCHEMA = '\n'.join(statements) + """
+SCHEMA = '\n'.join(statements)
+SEED = """
 INSERT INTO identification_keys(id,name) VALUES (1,'Fixture key');
 INSERT INTO workspaces(id,name) VALUES (1,'Canada'), (2,'USA');
 INSERT INTO species(id,genus,specific_epithet) VALUES (1,'Testphora','alpha');
@@ -69,13 +74,15 @@ for line in sys.stdin:
     try:
         request = json.loads(line)
         action = request['action']
-        if action == 'reset':
+        if action in ('reset', 'reset_empty'):
             if connection:
                 connection.close()
             connection = sqlite3.connect(':memory:', isolation_level=None)
             connection.row_factory = sqlite3.Row
             connection.execute('PRAGMA foreign_keys = ON')
             connection.executescript(SCHEMA)
+            if action == 'reset':
+                connection.executescript(SEED)
             result = None
         elif action in ('begin', 'commit', 'rollback'):
             connection.execute({'begin': 'BEGIN', 'commit': 'COMMIT', 'rollback': 'ROLLBACK'}[action])

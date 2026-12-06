@@ -1,4 +1,5 @@
 // Explicit provenance reads only. Evidence links never generate synthesized scores.
+const { serializeSpecimen } = require("./taxonomySpecimens");
 const id = (value) => value == null ? null : String(value);
 function serialize(row) {
   return Object.fromEntries(Object.entries(row).map(([key, value]) => [key,
@@ -11,15 +12,6 @@ async function selectIds(db, table, ids) {
   return rows(db, `SELECT * FROM ${table} WHERE id IN (${ids.map(() => "?").join(",")}) ORDER BY id`, ids);
 }
 const indexed = (values) => new Map(values.map((row) => [id(row.id), serialize(row)]));
-
-async function withSpecimenSpecies(db, specimens) {
-  const species = indexed(await selectIds(db, "species", [...new Set(specimens.map((row) => id(row.species_id)).filter(Boolean))]));
-  return specimens.map((row) => ({
-    ...serialize(row), species_id: id(row.species_id),
-    species: species.get(id(row.species_id)) || null,
-    legacy_species_id: id(row.species_id), legacy_species: species.get(id(row.species_id)) || null,
-  }));
-}
 
 async function specimenObservations(db, ids) {
   if (!ids.length) return [];
@@ -34,7 +26,8 @@ async function specimenObservations(db, ids) {
       JOIN character_states cs ON cs.id = sos.state_id AND cs.character_id = sos.character_id
       WHERE sos.specimen_observation_id IN (${placeholders}) ORDER BY cs.display_order, cs.name, cs.id`, observations.map((row) => id(row.id))),
   ]);
-  const specimenMap = indexed(await withSpecimenSpecies(db, specimens)), characterMap = indexed(characters), publicationMap = indexed(publications);
+  const specimenMap = new Map(specimens.map((row) => [id(row.id), serializeSpecimen(row)]));
+  const characterMap = indexed(characters), publicationMap = indexed(publications);
   const statesByObservation = new Map();
   for (const { specimen_observation_id, ...state } of states) {
     const key = id(specimen_observation_id);
@@ -83,4 +76,4 @@ async function descriptionProvenance(db, descriptionId) {
   return { materialPublications, observationPublications, observationSpecimens };
 }
 
-module.exports = { specimenObservations, descriptionProvenance, withSpecimenSpecies };
+module.exports = { specimenObservations, descriptionProvenance };

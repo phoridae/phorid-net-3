@@ -1,11 +1,11 @@
 const express = require("express");
 const taxonomyPool = require("../dbTaxonomy");
 const requireAdmin = require("../middleware/requireAdmin");
-const { descriptionProvenance, withSpecimenSpecies } = require("../services/taxonomyProvenance");
+const { descriptionProvenance } = require("../services/taxonomyProvenance");
 const gbifTaxonomy = require("../services/gbifTaxonomy");
 const { charactersWithStates, characterUsage } = require("../services/taxonomyCharacters");
 const gbifSpecimens = require("../services/gbifSpecimens");
-const { annotateCandidates } = require("../services/taxonomySpecimens");
+const { annotateCandidates, serializeSpecimen } = require("../services/taxonomySpecimens");
 
 const router = express.Router();
 
@@ -462,7 +462,6 @@ router.get("/descriptions/:id", async (req, res, next) => {
           `
             SELECT
               sr.id,
-              sr.species_id,
               sr.reference_type,
               sr.gbif_occurrence_key,
               sr.publication_id,
@@ -533,7 +532,6 @@ router.get("/descriptions/:id", async (req, res, next) => {
 
     const observationsById = new Map();
     const provenance = await descriptionProvenance(taxonomyPool, req.params.id);
-    const specimensWithSpecies = await withSpecimenSpecies(taxonomyPool, specimenRows);
 
     for (const observationRow of observationRows) {
       const observationId = serializeId(observationRow.observation_id);
@@ -628,22 +626,8 @@ router.get("/descriptions/:id", async (req, res, next) => {
         association_notes: publication.association_notes,
         association_created_at: publication.association_created_at,
       })),
-      specimen_references: specimensWithSpecies.map((specimen) => ({
-        id: serializeId(specimen.id),
-        species_id: specimen.species_id,
-        species: specimen.species,
-        legacy_species_id: specimen.legacy_species_id,
-        legacy_species: specimen.legacy_species,
-        reference_type: specimen.reference_type,
-        gbif_occurrence_key: serializeId(specimen.gbif_occurrence_key),
-        publication_id: serializeId(specimen.publication_id),
-        institution_code: specimen.institution_code,
-        collection_code: specimen.collection_code,
-        catalog_number: specimen.catalog_number,
-        specimen_label: specimen.specimen_label,
-        notes: specimen.notes,
-        created_at: specimen.created_at,
-        updated_at: specimen.updated_at,
+      specimen_references: specimenRows.map((specimen) => ({
+        ...serializeSpecimen(specimen),
         association_notes: specimen.association_notes,
         reported_material_examined: Boolean(specimen.reported_material_examined),
         directly_examined: Boolean(specimen.directly_examined),
