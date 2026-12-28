@@ -22,6 +22,8 @@ import TaxonomySection from "./components/taxonomy/TaxonomySection";
 import SpeciesManager from "./components/taxonomy/SpeciesManager";
 import CharacterManager from "./components/taxonomy/CharacterManager";
 import SpecimenManager from "./components/taxonomy/SpecimenManager";
+import TaxonomyDataEntry from "./components/taxonomy/TaxonomyDataEntry";
+import DescriptionManager from "./components/taxonomy/DescriptionManager";
 import GbifCache from './pages/GbifCache';
 import Crisis from './pages/Crisis';
 import About from './pages/About';
@@ -64,8 +66,8 @@ export default function App() {
             <Route path="species" element={<SpeciesManager />} />
             <Route path="specimens" element={<SpecimenManager />} />
             <Route path="characters" element={<CharacterManager />} />
-            <Route path="data-entry" element={<TaxonomySection sectionKey="data-entry" />} />
-            <Route path="descriptions" element={<TaxonomySection sectionKey="descriptions" />} />
+            <Route path="data-entry" element={<TaxonomyDataEntry />} />
+            <Route path="descriptions" element={<DescriptionManager />} />
             <Route path="keys" element={<TaxonomySection sectionKey="keys" />} />
             <Route path="*" element={<Navigate to="/admin/taxonomy/species" replace />} />
           </Route>

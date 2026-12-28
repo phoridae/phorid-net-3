@@ -2,8 +2,10 @@ const express = require("express");
 const taxonomyPool = require("../dbTaxonomy");
 const requireAdmin = require("../middleware/requireAdmin");
 const { descriptionProvenance } = require("../services/taxonomyProvenance");
+const { categoricalFrequencies, numericCoverage } = require("../services/taxonomySynthesis");
+const { formatSpecimenMeasurement } = require("../../frontend/src/utils/specimenMeasurement");
 const gbifTaxonomy = require("../services/gbifTaxonomy");
-const { charactersWithStates, characterUsage } = require("../services/taxonomyCharacters");
+const { charactersWithStates, characterUsage, characterTextFilter } = require("../services/taxonomyCharacters");
 const gbifSpecimens = require("../services/gbifSpecimens");
 const { annotateCandidates, serializeSpecimen } = require("../services/taxonomySpecimens");
 
@@ -38,11 +40,9 @@ function searchQuery(req) {
 }
 router.get("/characters/search", async (req, res, next) => {
   try {
-    const terms = searchQuery(req).split(/\s+/).slice(0, 8);
-    const conditions = terms.map(() => "(name LIKE ? ESCAPE '!' OR anatomical_region LIKE ? ESCAPE '!' OR description LIKE ? ESCAPE '!')");
-    const params = terms.flatMap((term) => Array(3).fill(`%${term.replace(/[!%_]/g, "!$&")}%`));
-    const [characters] = await taxonomyPool.query(`SELECT * FROM characters
-      WHERE ${conditions.join(" AND ")} ORDER BY name, id LIMIT 30`, params);
+    const { conditions, params } = characterTextFilter(searchQuery(req));
+    const [characters] = await taxonomyPool.query(`SELECT c.* FROM characters c
+      WHERE ${conditions.join(" AND ")} ORDER BY c.name, c.id LIMIT 30`, params);
     res.json(await charactersWithStates(taxonomyPool, characters));
   } catch (error) {
     if (error.status) return res.status(error.status).json({ error: error.message });
@@ -283,6 +283,7 @@ router.get("/workspaces/:id/species", async (req, res, next) => {
           id: serializeId(row.description_id),
           sex_scope: row.description_sex_scope,
           basis: row.description_basis,
+          title: row.description_interpretation_label,
           interpretation_label: row.description_interpretation_label,
           interpretation_type: row.description_interpretation_type,
           attribution_text: row.description_attribution_text,
@@ -389,8 +390,12 @@ router.get("/workspaces/:id/characters", async (req, res, next) => {
 });
 
 router.get("/descriptions/:id", async (req, res, next) => {
+  let db;
   try {
-    const [descriptionRows] = await taxonomyPool.query(
+    // Read saved values and their evidence from the same transaction snapshot.
+    db = await taxonomyPool.getConnection();
+    await db.beginTransaction();
+    const [descriptionRows] = await db.query(
       `
         SELECT
           sd.id AS description_id,
@@ -425,7 +430,7 @@ router.get("/descriptions/:id", async (req, res, next) => {
         FROM species_descriptions sd
         JOIN workspaces w ON w.id = sd.workspace_id
         JOIN species s ON s.id = sd.species_id
-        WHERE sd.id = ?
+        WHERE sd.id = CAST(? AS UNSIGNED)
       `,
       [req.params.id]
     );
@@ -433,12 +438,13 @@ router.get("/descriptions/:id", async (req, res, next) => {
     const row = descriptionRows[0];
 
     if (!row) {
+      await db.commit();
       return res.status(404).json({ error: "Description not found" });
     }
 
     const [[publicationRows], [specimenRows], [observationRows]] =
       await Promise.all([
-        taxonomyPool.query(
+        db.query(
           `
             SELECT
               p.id,
@@ -453,12 +459,12 @@ router.get("/descriptions/:id", async (req, res, next) => {
               dp.created_at AS association_created_at
             FROM description_publications dp
             JOIN publications p ON p.id = dp.publication_id
-            WHERE dp.description_id = ?
+            WHERE dp.description_id = CAST(? AS UNSIGNED)
             ORDER BY p.short_label, p.id
           `,
           [req.params.id]
         ),
-        taxonomyPool.query(
+        db.query(
           `
             SELECT
               sr.id,
@@ -478,17 +484,19 @@ router.get("/descriptions/:id", async (req, res, next) => {
               ds.created_at AS association_created_at
             FROM description_specimens ds
             JOIN specimen_references sr ON sr.id = ds.specimen_reference_id
-            WHERE ds.description_id = ?
+            WHERE ds.description_id = CAST(? AS UNSIGNED)
             ORDER BY sr.institution_code, sr.collection_code, sr.catalog_number, sr.id
           `,
           [req.params.id]
         ),
-        taxonomyPool.query(
+        db.query(
           `
             SELECT
               co.id AS observation_id,
               co.numeric_min,
               co.numeric_max,
+              co.numeric_min_decimal_places,
+              co.numeric_max_decimal_places,
               co.evidence_basis,
               co.notes AS observation_notes,
               co.created_at AS observation_created_at,
@@ -517,7 +525,7 @@ router.get("/descriptions/:id", async (req, res, next) => {
             LEFT JOIN character_states cs
               ON cs.id = os.state_id
               AND cs.character_id = os.character_id
-            WHERE co.description_id = ?
+            WHERE co.description_id = CAST(? AS UNSIGNED)
             ORDER BY
               c.anatomical_region,
               c.name,
@@ -531,7 +539,7 @@ router.get("/descriptions/:id", async (req, res, next) => {
       ]);
 
     const observationsById = new Map();
-    const provenance = await descriptionProvenance(taxonomyPool, req.params.id);
+    const provenance = await descriptionProvenance(db, req.params.id);
 
     for (const observationRow of observationRows) {
       const observationId = serializeId(observationRow.observation_id);
@@ -543,6 +551,8 @@ router.get("/descriptions/:id", async (req, res, next) => {
         observationsById.set(observationId, {
           id: observationId,
           evidence_basis: observationRow.evidence_basis,
+          numeric_min_decimal_places: observationRow.numeric_min_decimal_places ?? null,
+          numeric_max_decimal_places: observationRow.numeric_max_decimal_places ?? null,
           publication_evidence: provenance.observationPublications.get(observationId) || [],
           specimen_evidence: provenance.observationSpecimens.get(observationId) || [],
           notes: observationRow.observation_notes,
@@ -580,10 +590,30 @@ router.get("/descriptions/:id", async (req, res, next) => {
       }
     }
 
+    const observations = [...observationsById.values()];
+    for (const observation of observations) {
+      const evidence = observation.specimen_evidence;
+      if (observation.character.data_type === "categorical") {
+        const states = new Map(evidence.flatMap((assertion) => assertion.states.map((state) => [state.id, state])));
+        observation.categorical_summary = categoricalFrequencies(evidence, [...states.values()], specimenRows.length);
+      } else {
+        const coverage = numericCoverage(evidence);
+        observation.numeric_coverage = coverage;
+        observation.numeric_display = observation.numeric_range ? `${formatSpecimenMeasurement({
+          numeric_min: observation.numeric_range.min,
+          numeric_max: observation.numeric_range.max,
+          numeric_min_decimal_places: observation.numeric_min_decimal_places,
+          numeric_max_decimal_places: observation.numeric_max_decimal_places,
+        }, observation.numeric_range.unit)}${coverage.incomplete ? " (incomplete bounds)" : ""}` : "Unscored";
+      }
+    }
+
+    await db.commit();
     res.json({
       id: serializeId(row.description_id),
       sex_scope: row.sex_scope,
       basis: row.basis,
+      title: row.interpretation_label,
       interpretation_label: row.interpretation_label,
       interpretation_type: row.interpretation_type,
       attribution_text: row.attribution_text,
@@ -634,10 +664,15 @@ router.get("/descriptions/:id", async (req, res, next) => {
         material_examined_publications: provenance.materialPublications.get(serializeId(specimen.id)) || [],
         association_created_at: specimen.association_created_at,
       })),
-      character_observations: [...observationsById.values()],
+      character_observations: observations,
     });
   } catch (error) {
+    if (db) {
+      try { await db.rollback(); } catch (rollbackError) { console.error("Taxonomy read rollback failed:", rollbackError); }
+    }
     next(error);
+  } finally {
+    if (db) db.release();
   }
 });
 

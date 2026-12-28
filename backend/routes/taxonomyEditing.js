@@ -1,12 +1,15 @@
 const { normalizeSpecimenIdentity } = require("../../frontend/src/utils/specimenIdentity");
+const { parseSpecimenBound } = require("../../frontend/src/utils/specimenMeasurement");
 const express = require("express");
 const pool = require("../dbTaxonomy");
 const requireAdmin = require("../middleware/requireAdmin");
 const { specimenObservations } = require("../services/taxonomyProvenance");
 const gbifTaxonomy = require("../services/gbifTaxonomy");
-const { charactersWithStates } = require("../services/taxonomyCharacters");
+const { charactersWithStates, characterLibrary } = require("../services/taxonomyCharacters");
 const gbifSpecimens = require("../services/gbifSpecimens");
 const { withSpecimenSummary, resolveGbifIdentification, searchSpecimens, serializeSpecimen, suggestSpecimenIdentification } = require("../services/taxonomySpecimens");
+const { specimenMatrix } = require("../services/taxonomySpecimenMatrix");
+const { synthesisCandidates, calculateSynthesis } = require("../services/taxonomySynthesis");
 
 const router = express.Router();
 router.use(requireAdmin);
@@ -61,6 +64,7 @@ const descriptionFields = {
   workspace_id: identifier, species_id: identifier,
   sex_scope: choice(["general", "female", "male"]),
   basis: choice(["publication", "new_observations", "mixed"], true),
+  title: text(255),
   interpretation_label: text(255),
   interpretation_type: choice(["published", "new_interpretation", "alternative", "synthesis"]),
   attribution_text: text(255),
@@ -300,6 +304,24 @@ router.post("/workspaces/:id/characters", mutation(async (req, db) => {
     [req.params.id, values.character_id, values.display_order ?? 0]);
   return { workspace_id: req.params.id, ...values, display_order: values.display_order ?? 0 };
 }, 201));
+router.post("/workspaces/:workspaceId/characters/bulk", mutation(async (req, db) => {
+  const { workspaceId } = req.params;
+  const { character_ids: ids } = body(req, { character_ids: idList }, ["character_ids"]);
+  if (!ids.length) fail(400, "Select at least one character");
+  await find(db, "workspaces", workspaceId);
+  const placeholders = ids.map(() => "CAST(? AS UNSIGNED)").join(", ");
+  const definitions = await rows(db, `SELECT id FROM characters WHERE id IN (${placeholders}) ORDER BY id FOR UPDATE`, ids);
+  if (definitions.length !== ids.length) fail(404, "A selected character no longer exists");
+  const memberships = await rows(db, `SELECT character_id FROM workspace_characters
+    WHERE workspace_id = CAST(? AS UNSIGNED) AND character_id IN (${placeholders}) FOR UPDATE`, [workspaceId, ...ids]);
+  const existing = new Set(memberships.map(({ character_id }) => String(character_id)));
+  const added = ids.filter((id) => !existing.has(id));
+  if (added.length) {
+    await db.query(`INSERT INTO workspace_characters (workspace_id, character_id, display_order)
+      VALUES ${added.map(() => "(?, ?, 0)").join(", ")}`, added.flatMap((id) => [workspaceId, id]));
+  }
+  return { workspace_id: workspaceId, added_character_ids: added, existing_character_ids: ids.filter((id) => existing.has(id)) };
+}));
 router.delete("/workspaces/:id/characters/:characterId", mutation(async (req, db) => {
   await find(db, "workspaces", req.params.id);
   if (!(await rows(db, "SELECT character_id FROM workspace_characters WHERE workspace_id = ? AND character_id = ? FOR UPDATE", [req.params.id, req.params.characterId])).length) fail(404, "Character membership not found");
@@ -333,13 +355,23 @@ async function validateDescription(db, values) {
     if (!source || String(source.species_id) !== String(values.species_id)) fail(400, "derived_from_description_id must reference an existing description of the same species");
   }
 }
+function applyDescriptionTitle(values) {
+  if (!Object.hasOwn(values, "title")) return values;
+  if (Object.hasOwn(values, "interpretation_label") && values.title !== values.interpretation_label) {
+    fail(400, "title and interpretation_label must match when both are supplied");
+  }
+  const { title, ...rest } = values;
+  return { ...rest, interpretation_label: title };
+}
+const serializeDescription = (row) => ({ ...serialize(row), title: row.interpretation_label });
+
 router.post("/descriptions", mutation(async (req, db) => {
-  const values = body(req, descriptionFields, ["workspace_id", "species_id"]);
+  const values = applyDescriptionTitle(body(req, descriptionFields, ["workspace_id", "species_id"]));
   await validateDescription(db, values);
-  return insert(db, "species_descriptions", { prepared_by_uid: req.user.uid, ...values });
+  return serializeDescription(await insert(db, "species_descriptions", { prepared_by_uid: req.user.uid, ...values }));
 }, 201));
 router.patch("/descriptions/:id", mutation(async (req, db) => {
-  const values = body(req, descriptionFields);
+  const values = applyDescriptionTitle(body(req, descriptionFields));
   const current = await find(db, "species_descriptions", req.params.id);
   const combined = { ...current, ...values };
   await validateDescription(db, combined);
@@ -351,7 +383,7 @@ router.patch("/descriptions/:id", mutation(async (req, db) => {
       AND NOT EXISTS (SELECT 1 FROM workspace_characters wc WHERE wc.workspace_id = ? AND wc.character_id = co.character_id) LIMIT 1`,
     [req.params.id, combined.workspace_id], "Destination workspace is missing observed characters");
   }
-  return update(db, "species_descriptions", req.params.id, values);
+  return serializeDescription(await update(db, "species_descriptions", req.params.id, values));
 }));
 
 const numericBound = (value) => {
@@ -392,7 +424,12 @@ router.put("/descriptions/:id/observations/:characterId", mutation(async (req, d
   }
   const params = [req.params.id, req.params.characterId];
   const [existing] = await rows(db, "SELECT * FROM character_observations WHERE description_id = ? AND character_id = ? FOR UPDATE", params);
-  const observationValues = { numeric_min: values.numeric_min ?? null, numeric_max: values.numeric_max ?? null, notes: values.notes ?? null,
+  const numericMin = values.numeric_min ?? null;
+  const numericMax = values.numeric_max ?? null;
+  const observationValues = { numeric_min: numericMin, numeric_max: numericMax,
+    numeric_min_decimal_places: numericMin !== null && numericMin === Number(existing?.numeric_min) ? existing?.numeric_min_decimal_places ?? null : null,
+    numeric_max_decimal_places: numericMax !== null && numericMax === Number(existing?.numeric_max) ? existing?.numeric_max_decimal_places ?? null : null,
+    notes: values.notes ?? null,
     evidence_basis: values.evidence_basis ?? existing?.evidence_basis ?? "unspecified" };
   const observation = existing
     ? await update(db, "character_observations", existing.id, observationValues)
@@ -446,6 +483,40 @@ function specimenSearch(workspaceOnly) {
 // Global registry search includes reusable vouchers without an identification in the selected workspace.
 router.get("/specimen-references/search", specimenSearch(false));
 router.get("/workspaces/:workspaceId/specimens", specimenSearch(true));
+router.get("/workspaces/:workspaceId/specimen-matrix", async (req, res, next) => {
+  try {
+    const speciesId = req.query.species_id == null ? null : identifier(req.query.species_id);
+    const page = pageParameter(req.query.page, "page", 1, 4294967295);
+    const pageSize = pageParameter(req.query.page_size, "page_size", 25, 100);
+    const matrix = await specimenMatrix(pool, req.params.workspaceId, { speciesId, page, pageSize });
+    if (!matrix) fail(404, "Workspace not found");
+    res.json(matrix);
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    next(error);
+  }
+});
+
+router.get("/workspaces/:workspaceId/character-library", read(async (req) => {
+  const query = text(200)(req.query.q ?? "").trim();
+  const filter = choice(["all", "available", "observed"])(req.query.filter ?? "all");
+  const region = text(128)(req.query.region ?? null);
+  const sourceWorkspaceId = req.query.source_workspace_id == null ? null : identifier(req.query.source_workspace_id);
+  const page = pageParameter(req.query.page, "page", 1, 4294967295);
+  const pageSize = pageParameter(req.query.page_size, "page_size", 20, 100);
+  const result = await characterLibrary(pool, req.params.workspaceId, { query, filter, region, sourceWorkspaceId, page, pageSize });
+  if (!result) fail(404, "Workspace not found");
+  return result;
+}));
+
+function pageParameter(value, field, defaultValue, max) {
+  if (value == null) return defaultValue;
+  if (typeof value !== "string" || !/^[1-9]\d*$/.test(value) || Number(value) > max) {
+    fail(400, `${field} must be an integer from 1 to ${max}`);
+  }
+  return Number(value);
+}
+
 router.get("/specimen-references/duplicates", async (req, res, next) => {
   try {
     const identity = normalizeSpecimenIdentity({
@@ -606,6 +677,10 @@ router.patch("/specimen-references/:id", mutation(async (req, db) => {
 }));
 router.delete("/specimen-references/:id", mutation(async (req, db) => {
   await find(db, "specimen_references", req.params.id);
+  const assertions = await rows(db, "SELECT observed_by_uid FROM specimen_observations WHERE specimen_reference_id = ? FOR UPDATE", [req.params.id]);
+  if (assertions.some((assertion) => assertion.observed_by_uid !== req.user.uid)) {
+    fail(409, "Cannot delete a specimen with observations recorded by another researcher or with unknown attribution");
+  }
   await db.query("DELETE FROM specimen_references WHERE id = ?", [req.params.id]);
 }, 204, "Cannot delete specimen reference: it is linked to a description"));
 
@@ -671,8 +746,29 @@ router.delete("/descriptions/:id/publications/:publicationId", mutation(async (r
   if (!result.affectedRows) fail(404, "Description publication association not found");
 }, 204));
 
+const specimenBounds = ["numeric_min", "numeric_max"];
+function specimenBound(value) {
+  if (typeof value === "string") {
+    const parsed = parseSpecimenBound(value);
+    if (!parsed) fail(400, "Numeric bounds must fit DECIMAL(12,6)");
+    return parsed;
+  }
+  const numeric = numericBound(value);
+  return { value: numeric === null ? null : numeric.toFixed(6), decimalPlaces: null };
+}
+function storeSpecimenBounds(values, current = {}) {
+  for (const field of specimenBounds) {
+    if (!Object.hasOwn(values, field)) continue;
+    const { value, decimalPlaces } = values[field];
+    const metadata = `${field}_decimal_places`;
+    values[field] = value;
+    // An older numeric client may echo the same bound without knowing its scale.
+    values[metadata] = value !== null && value === current[field] ? decimalPlaces ?? current[metadata] : decimalPlaces;
+  }
+}
+
 const specimenObservationFields = {
-  state_ids: idList, numeric_min: numericBound, numeric_max: numericBound,
+  state_ids: idList, numeric_min: specimenBound, numeric_max: specimenBound,
   observation_basis: choice(["direct_exam", "publication", "other"]),
   observed_by_uid: text(128), attribution_text: text(255), source_publication_id: nullableId, notes: text(65535),
 };
@@ -687,7 +783,10 @@ async function validateObservationValues(db, character, values, requireValues) {
     }
   } else {
     if (states || (requireValues && !numeric)) fail(400, "Numeric observations require numeric bounds and cannot contain state_ids");
-    if (values.numeric_min != null && values.numeric_max != null && values.numeric_min > values.numeric_max) fail(400, "numeric_min must be <= numeric_max");
+    const { numeric_min: min, numeric_max: max } = values;
+    if (min != null && max != null && parseSpecimenBound(min).millionths > parseSpecimenBound(max).millionths) {
+      fail(400, "numeric_min must be <= numeric_max");
+    }
   }
 }
 async function replaceSpecimenStates(db, observation, stateIds) {
@@ -696,33 +795,72 @@ async function replaceSpecimenStates(db, observation, stateIds) {
     await db.query("INSERT INTO specimen_observation_states (specimen_observation_id, character_id, state_id) VALUES (?, ?, ?)", [observation.id, observation.character_id, stateId]);
   }
 }
+function validateObservationSource({ observation_basis, attribution_text }) {
+  if (observation_basis === "other" && !attribution_text?.trim()) fail(400, "Enter a source attribution for an Other observation");
+}
+function requireObservationRecorder(observation, uid) {
+  if (!observation.observed_by_uid || observation.observed_by_uid !== uid) {
+    fail(403, "Only the researcher who recorded this observation can change it");
+  }
+}
+async function requireUnlinkedObservation(db, id, message = "This observation supports a species description. Add an independent observation to record a correction.") {
+  // Evidence attachment also locks the assertion before writing its links.
+  await conflictIf(db, `SELECT specimen_observation_id FROM character_observation_specimen_evidence
+    WHERE specimen_observation_id = ? LIMIT 1 FOR UPDATE`, [id], message);
+}
 router.post("/specimen-references/:specimenId/observations", mutation(async (req, db) => {
-  const { state_ids, ...values } = body(req, { character_id: identifier, ...specimenObservationFields }, ["character_id"]);
+  const { state_ids, observed_by_uid, ...values } = body(req, { character_id: identifier, ...specimenObservationFields }, ["character_id"]);
+  if (observed_by_uid != null && observed_by_uid !== req.user.uid) fail(403, "You can only record an observation under your own authenticated UID");
+  validateObservationSource(values);
   await find(db, "specimen_references", req.params.specimenId);
   const character = await find(db, "characters", values.character_id);
+  storeSpecimenBounds(values);
   await validateObservationValues(db, character, { ...values, ...(state_ids !== undefined ? { state_ids } : {}) }, true);
   await validatePublication(db, values.source_publication_id);
-  if ((values.observation_basis || "direct_exam") === "direct_exam" && !Object.hasOwn(values, "observed_by_uid")) values.observed_by_uid = req.user.uid;
+  values.observed_by_uid = values.observation_basis === "publication" ? observed_by_uid ?? null : req.user.uid;
   const observation = await insert(db, "specimen_observations", { ...values, specimen_reference_id: req.params.specimenId });
   if (state_ids !== undefined) await replaceSpecimenStates(db, observation, state_ids);
   return (await specimenObservations(db, [observation.id]))[0];
 }, 201));
 router.patch("/specimen-observations/:id", mutation(async (req, db) => {
-  const { state_ids, ...values } = body(req, specimenObservationFields);
+  const { state_ids, observed_by_uid, ...values } = body(req, specimenObservationFields);
   const existing = await find(db, "specimen_observations", req.params.id);
+  requireObservationRecorder(existing, req.user.uid);
+  if (observed_by_uid !== undefined && observed_by_uid !== existing.observed_by_uid) fail(403, "The observation recorder is immutable");
   const character = await find(db, "characters", existing.character_id);
+  const current = serialize(existing);
+  for (const field of specimenBounds) {
+    current[field] = existing[field] == null ? null : parseSpecimenBound(String(existing[field])).value;
+  }
+  storeSpecimenBounds(values, current);
+  if (values.observation_basis === "direct_exam" && current.observation_basis !== "direct_exam") values.source_publication_id = null;
+  validateObservationSource({ ...current, ...values });
   await validateObservationValues(db, character, {
-    ...(character.data_type === "numeric_range" ? { numeric_min: existing.numeric_min == null ? null : Number(existing.numeric_min), numeric_max: existing.numeric_max == null ? null : Number(existing.numeric_max) } : {}),
+    ...(character.data_type === "numeric_range" ? { numeric_min: current.numeric_min, numeric_max: current.numeric_max } : {}),
     ...values, ...(state_ids !== undefined ? { state_ids } : {}),
   }, false);
   await validatePublication(db, values.source_publication_id);
-  if (values.observation_basis === "direct_exam" && existing.observation_basis !== "direct_exam" && !Object.hasOwn(values, "observed_by_uid")) values.observed_by_uid = req.user.uid;
-  if (Object.keys(values).length) await update(db, "specimen_observations", req.params.id, values);
-  if (state_ids !== undefined) await replaceSpecimenStates(db, existing, state_ids);
+  const changes = Object.fromEntries(Object.entries(values).filter(([field, value]) => value !== current[field]));
+  let statesChanged = false;
+  if (state_ids !== undefined) {
+    const links = await rows(db, "SELECT state_id FROM specimen_observation_states WHERE specimen_observation_id = ?", [existing.id]);
+    const currentStates = new Set(links.map(({ state_id }) => String(state_id)));
+    statesChanged = state_ids.length !== currentStates.size || state_ids.some((id) => !currentStates.has(id));
+  }
+  if (Object.keys(changes).length || statesChanged) {
+    await requireUnlinkedObservation(db, existing.id);
+    if (Object.keys(changes).length) await update(db, "specimen_observations", req.params.id, changes);
+    if (statesChanged) {
+      await replaceSpecimenStates(db, existing, state_ids);
+      await db.query("UPDATE specimen_observations SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", [existing.id]);
+    }
+  }
   return (await specimenObservations(db, [req.params.id]))[0];
 }));
 router.delete("/specimen-observations/:id", mutation(async (req, db) => {
-  await find(db, "specimen_observations", req.params.id);
+  const observation = await find(db, "specimen_observations", req.params.id);
+  requireObservationRecorder(observation, req.user.uid);
+  await requireUnlinkedObservation(db, observation.id, "This observation supports a species description and cannot be deleted.");
   await db.query("DELETE FROM specimen_observations WHERE id = ?", [req.params.id]);
 }, 204));
 
@@ -765,5 +903,180 @@ router.put("/descriptions/:descriptionId/observations/:characterId/publication-e
   }
   return { character_observation_id: String(observation.id), ...values };
 }));
+
+function distinctIds(value) {
+  const ids = idList(value);
+  if (ids.length !== value.length) fail(400, "Selections must not contain duplicate IDs");
+  return ids;
+}
+
+const synthesisSelection = {
+  specimen_reference_ids: distinctIds,
+  character_ids: distinctIds,
+  evidence: (entries) => {
+    if (!Array.isArray(entries)) fail(400, "evidence must be an array of choices");
+    const fields = { specimen_reference_id: identifier, character_id: identifier, specimen_observation_id: nullableId };
+    return entries.map((entry) => body({ body: entry }, fields, Object.keys(fields)));
+  },
+};
+const synthesisMetadata = {
+  interpretation_label: descriptionFields.interpretation_label, title: descriptionFields.title, sex_scope: descriptionFields.sex_scope,
+  interpretation_type: descriptionFields.interpretation_type, attribution_text: descriptionFields.attribution_text,
+  diagnosis: descriptionFields.diagnosis, remarks: descriptionFields.remarks,
+};
+const selectionFields = ["specimen_reference_ids", "character_ids"];
+const speciesSynthesisPath = "/workspaces/:workspaceId/species/:speciesId";
+
+function read(handler) {
+  return async (req, res, next) => {
+    try { res.json(await handler(req)); }
+    catch (error) { if (error.status) return res.status(error.status).json({ error: error.message }); next(error); }
+  };
+}
+
+router.get(`${speciesSynthesisPath}/synthesis-candidates`, read(async (req) =>
+  synthesisCandidates(pool, req.params.workspaceId, req.params.speciesId)));
+
+router.post(`${speciesSynthesisPath}/synthesis-preview`, read(async (req) => {
+  const selection = body(req, synthesisSelection, selectionFields);
+  const candidates = await synthesisCandidates(pool, req.params.workspaceId, req.params.speciesId, selection);
+  return calculateSynthesis(candidates, selection);
+}));
+
+router.get("/workspaces/:workspaceId/descriptions", read(async (req) => {
+  const workspaceId = req.params.workspaceId;
+  const speciesId = req.query.species_id == null ? null : identifier(req.query.species_id);
+  if (!(await rows(pool, "SELECT id FROM workspaces WHERE id = CAST(? AS UNSIGNED)", [workspaceId])).length) fail(404, "Workspace not found");
+  const filter = speciesId ? "AND d.species_id = CAST(? AS UNSIGNED)" : "";
+  return (await rows(pool, `SELECT d.*,
+    (SELECT COUNT(*) FROM description_specimens ds WHERE ds.description_id = d.id) AS specimens_examined_count,
+    (SELECT COUNT(*) FROM character_observations co WHERE co.description_id = d.id AND
+      (co.numeric_min IS NOT NULL OR co.numeric_max IS NOT NULL OR
+        EXISTS (SELECT 1 FROM observation_states os WHERE os.observation_id = co.id))) AS scored_characters_count
+    FROM species_descriptions d WHERE d.workspace_id = CAST(? AS UNSIGNED)
+    ${filter} ORDER BY d.id`, speciesId ? [workspaceId, speciesId] : [workspaceId])).map((row) => ({
+    ...serializeDescription(row),
+    specimens_examined_count: Number(row.specimens_examined_count),
+    scored_characters_count: Number(row.scored_characters_count),
+  }));
+}));
+
+async function replaceSynthesisMaterial(db, descriptionId, selectedIds) {
+  const current = new Set((await rows(db, `SELECT specimen_reference_id FROM description_specimens
+    WHERE description_id = CAST(? AS UNSIGNED) FOR UPDATE`, [descriptionId])).map(({ specimen_reference_id }) => String(specimen_reference_id)));
+  const selected = new Set(selectedIds);
+  for (const specimenId of current) {
+    if (!selected.has(specimenId)) await db.query(`DELETE FROM description_specimens
+      WHERE description_id = CAST(? AS UNSIGNED) AND specimen_reference_id = CAST(? AS UNSIGNED)`, [descriptionId, specimenId]);
+  }
+  for (const specimenId of selected) {
+    if (!current.has(specimenId)) await db.query("INSERT INTO description_specimens (description_id, specimen_reference_id) VALUES (?, ?)", [descriptionId, specimenId]);
+  }
+}
+
+async function replaceSynthesisObservations(db, descriptionId, characters) {
+  const existing = await rows(db, `SELECT * FROM character_observations
+    WHERE description_id = CAST(? AS UNSIGNED) FOR UPDATE`, [descriptionId]);
+  const currentByCharacter = new Map(existing.map((row) => [String(row.character_id), row]));
+  const selected = new Set(characters.map(({ character }) => character.id));
+  for (const row of existing) {
+    if (!selected.has(String(row.character_id))) await db.query("DELETE FROM character_observations WHERE id = CAST(? AS UNSIGNED)", [row.id]);
+  }
+  for (const score of characters) {
+    const characterId = score.character.id;
+    const current = currentByCharacter.get(characterId);
+    const publicationEvidence = current && (await rows(db, `SELECT publication_id FROM character_observation_publications
+      WHERE character_observation_id = CAST(? AS UNSIGNED) LIMIT 1 FOR UPDATE`, [current.id])).length > 0;
+    const specimenEvidence = score.evidence.length > 0;
+    const values = {
+      numeric_min: score.numeric_min?.toFixed(6) ?? null,
+      numeric_max: score.numeric_max?.toFixed(6) ?? null,
+      numeric_min_decimal_places: score.numeric_min_decimal_places ?? null,
+      numeric_max_decimal_places: score.numeric_max_decimal_places ?? null,
+      evidence_basis: publicationEvidence ? (specimenEvidence ? "mixed" : "publication") : specimenEvidence ? "specimen" : "unspecified",
+    };
+    const observation = current ? await update(db, "character_observations", current.id, values)
+      : await insert(db, "character_observations", { description_id: descriptionId, character_id: characterId, ...values });
+    await db.query("DELETE FROM observation_states WHERE observation_id = CAST(? AS UNSIGNED)", [observation.id]);
+    for (const stateId of score.state_ids || []) {
+      await db.query("INSERT INTO observation_states (observation_id, character_id, state_id) VALUES (?, ?, ?)", [observation.id, characterId, stateId]);
+    }
+    const oldEvidence = await rows(db, `SELECT specimen_observation_id FROM character_observation_specimen_evidence
+      WHERE character_observation_id = CAST(? AS UNSIGNED) FOR UPDATE`, [observation.id]);
+    const retained = new Set(oldEvidence.map(({ specimen_observation_id }) => String(specimen_observation_id)));
+    const chosen = new Set(score.evidence.map(({ specimen_observation_id }) => specimen_observation_id));
+    for (const id of retained) {
+      if (!chosen.has(id)) await db.query(`DELETE FROM character_observation_specimen_evidence
+        WHERE character_observation_id = CAST(? AS UNSIGNED) AND specimen_observation_id = CAST(? AS UNSIGNED)`, [observation.id, id]);
+    }
+    for (const { specimen_observation_id, specimen_reference_id } of score.evidence) {
+      if (!retained.has(specimen_observation_id)) await db.query(`INSERT INTO character_observation_specimen_evidence
+        (character_observation_id, description_id, specimen_reference_id, specimen_observation_id, character_id) VALUES (?, ?, ?, ?, ?)`,
+      [observation.id, descriptionId, specimen_reference_id, specimen_observation_id, characterId]);
+    }
+  }
+}
+
+async function saveSpecimenSynthesis(req, db) {
+  const { workspaceId, speciesId, descriptionId } = req.params;
+  const { specimen_reference_ids, character_ids, evidence, ...metadata } = body(req,
+    { ...synthesisSelection, ...synthesisMetadata }, selectionFields);
+  const selection = { specimen_reference_ids, character_ids, evidence };
+  if (descriptionId) await find(db, "workspaces", workspaceId);
+  const current = descriptionId ? await find(db, "species_descriptions", descriptionId) : null;
+  if (current && (String(current.workspace_id) !== workspaceId || String(current.species_id) !== speciesId)) {
+    fail(404, "Description is not part of this workspace and species");
+  }
+  const candidates = await synthesisCandidates(db, workspaceId, speciesId, selection, true);
+  const preview = calculateSynthesis(candidates, selection);
+  if (preview.unresolved_competing_assertions.length) fail(409, "Resolve competing specimen assertions before saving");
+  if (preview.invalid_numeric_ranges.length) fail(409, "Resolve crossed numeric endpoints before saving");
+
+  const chosen = new Set(preview.characters.flatMap((score) => score.evidence.map(({ specimen_observation_id }) => specimen_observation_id)));
+  const publishedEvidence = candidates.observations.some((assertion) => chosen.has(assertion.id) && assertion.observation_basis === "publication");
+  const existingPublications = current && (await rows(db, `SELECT publication_id FROM description_publications
+    WHERE description_id = CAST(? AS UNSIGNED) LIMIT 1 FOR UPDATE`, [descriptionId])).length > 0;
+  const values = { ...applyDescriptionTitle(metadata), prepared_by_uid: req.user.uid,
+    basis: publishedEvidence || existingPublications || ["publication", "mixed"].includes(current?.basis) ? "mixed" : "new_observations" };
+  const description = current ? await update(db, "species_descriptions", descriptionId, values)
+    : await insert(db, "species_descriptions", { workspace_id: workspaceId, species_id: speciesId, interpretation_type: "synthesis", ...values });
+  await replaceSynthesisMaterial(db, description.id, specimen_reference_ids);
+  await replaceSynthesisObservations(db, description.id, preview.characters);
+  return { description: serializeDescription(description), synthesis: { ...preview, status: "saved" } };
+}
+
+router.post(`${speciesSynthesisPath}/descriptions`, mutation(saveSpecimenSynthesis, 201));
+router.put(`${speciesSynthesisPath}/descriptions/:descriptionId/synthesis`, mutation(saveSpecimenSynthesis));
+
+router.post("/descriptions/:id/duplicate", mutation(async (req, db) => {
+  const sourceId = req.params.id;
+  const optionalBody = req.body == null || (req.body && !Array.isArray(req.body) && typeof req.body === "object" && Object.keys(req.body).length === 0);
+  const metadata = optionalBody ? {} : applyDescriptionTitle(body(req, {
+    interpretation_label: descriptionFields.interpretation_label, title: descriptionFields.title,
+  }));
+  const { id, created_at, updated_at, ...source } = await find(db, "species_descriptions", sourceId);
+  const copy = await insert(db, "species_descriptions", { ...source, ...metadata, derived_from_description_id: id, prepared_by_uid: req.user.uid });
+  for (const [table, columns] of [
+    ["description_specimens", "specimen_reference_id, reported_material_examined, directly_examined, notes, created_at"],
+    ["description_publications", "publication_id, notes, created_at"],
+    ["description_specimen_publications", "specimen_reference_id, publication_id, notes, created_at"],
+    ["character_observations", "character_id, numeric_min, numeric_max, numeric_min_decimal_places, numeric_max_decimal_places, evidence_basis, notes"],
+  ]) {
+    await db.query(`INSERT INTO ${table} (description_id, ${columns})
+      SELECT ?, ${columns} FROM ${table} WHERE description_id = CAST(? AS UNSIGNED)`, [copy.id, sourceId]);
+  }
+  for (const [table, linkKey, columns, selected] of [
+    ["observation_states", "observation_id", "character_id, state_id, created_at", "l.character_id, l.state_id, l.created_at"],
+    ["character_observation_publications", "character_observation_id", "publication_id, notes, created_at", "l.publication_id, l.notes, l.created_at"],
+    ["character_observation_specimen_evidence", "character_observation_id", "description_id, specimen_reference_id, specimen_observation_id, character_id, notes, created_at", "dest.description_id, l.specimen_reference_id, l.specimen_observation_id, l.character_id, l.notes, l.created_at"],
+  ]) {
+    await db.query(`INSERT INTO ${table} (${linkKey}, ${columns})
+      SELECT dest.id, ${selected} FROM ${table} l
+      JOIN character_observations src ON src.id = l.${linkKey}
+      JOIN character_observations dest ON dest.character_id = src.character_id AND dest.description_id = CAST(? AS UNSIGNED)
+      WHERE src.description_id = CAST(? AS UNSIGNED)`, [copy.id, sourceId]);
+  }
+  return serializeDescription(copy);
+}, 201));
 
 module.exports = router;

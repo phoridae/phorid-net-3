@@ -9,7 +9,15 @@ import sys
 import re
 from pathlib import Path
 
-source = (Path(__file__).resolve().parents[3] / 'db/schema/johnhash_phorid_taxonomy.sql').read_text()
+db_path = Path(__file__).resolve().parents[3] / 'db'
+source = (db_path / 'schema/johnhash_phorid_taxonomy.sql').read_text()
+# Some schema exports omit CHECK clauses. Include the checks from the precision
+# migrations when assembling the in-memory DDL. The export already has the columns.
+precision_checks = {}
+for migration in (db_path / 'migrations').glob('*-observation-precision.sql'):
+    sql = migration.read_text()
+    table = re.search(r'ALTER TABLE (?:`\w+`\.)?`(\w+)`', sql).group(1)
+    precision_checks[table] = re.findall(r'^\s*ADD (CONSTRAINT `[^\n]+` CHECK [^\n]+)[,;]$', sql, re.MULTILINE)
 statements = []
 for table, definition in re.findall(r'CREATE TABLE `(\w+)` \(\n([\s\S]*?)\n\)', source):
     alters = '\n'.join(re.findall(r'ALTER TABLE `' + table + r'`\s+([\s\S]*?);', source))
@@ -17,13 +25,16 @@ for table, definition in re.findall(r'CREATE TABLE `(\w+)` \(\n([\s\S]*?)\n\)', 
     columns = []
     for line in definition.strip().splitlines():
         column = line.strip().rstrip(',')
+        if column.startswith('CONSTRAINT '):
+            columns.append(column)
+            continue
         name = re.match(r'`(\w+)`', column).group(1)
         if table == 'specimen_references' and name == 'species_id':
             continue
         enum = re.search(r"enum\(([^)]+)\)", column)
         column = re.sub(r'enum\([^)]+\)', 'TEXT', column)
         column = re.sub(r'bigint\(\d+\) UNSIGNED', 'INTEGER', column)
-        column = re.sub(r'(?:tinyint|int)\(\d+\)(?: UNSIGNED)?', 'INTEGER', column)
+        column = re.sub(r'(?<=` )(?:tinyint|int)\b(?:\(\d+\))?(?: UNSIGNED)?', 'INTEGER', column)
         column = re.sub(r'decimal\(\d+,\d+\)', 'NUMERIC', column)
         column = re.sub(r'varchar\(\d+\)|\btimestamp\b', 'TEXT', column)
         column = column.replace(' ON UPDATE current_timestamp()', '').replace('current_timestamp()', 'CURRENT_TIMESTAMP')
@@ -32,6 +43,10 @@ for table, definition in re.findall(r'CREATE TABLE `(\w+)` \(\n([\s\S]*?)\n\)', 
         if enum:
             column += ' CHECK (`' + name + '` IN (' + enum.group(1) + '))'
         columns.append(column)
+    for check in precision_checks.get(table, []):
+        constraint = check.split('`')[1]
+        if constraint not in definition and constraint not in alters:
+            columns.append(check)
     for primary in re.findall(r'ADD PRIMARY KEY (\([^)]+\))', alters):
         if not auto_id:
             columns.append('PRIMARY KEY ' + primary)
@@ -70,6 +85,12 @@ INSERT INTO species_descriptions(id,workspace_id,species_id,sex_scope) VALUES (1
 """
 
 connection = None
+def serialize_row(row):
+    # Match mysql2's lossless BIGINT transport across the JSON fixture boundary.
+    return {key: str(value) if isinstance(value, int) and abs(value) > 2**53 - 1 else value
+            for key, value in dict(row).items()}
+
+
 for line in sys.stdin:
     try:
         request = json.loads(line)
@@ -90,7 +111,7 @@ for line in sys.stdin:
         else:
             statement = request['sql'].replace(' FOR UPDATE', '').replace('LAST_INSERT_ID()', 'last_insert_rowid()')
             cursor = connection.execute(statement, request.get('params', []))
-            result = [dict(row) for row in cursor.fetchall()] if cursor.description else {'affectedRows': cursor.rowcount}
+            result = [serialize_row(row) for row in cursor.fetchall()] if cursor.description else {'affectedRows': cursor.rowcount}
         print(json.dumps({'result': result}), flush=True)
     except Exception as error:
         code = None

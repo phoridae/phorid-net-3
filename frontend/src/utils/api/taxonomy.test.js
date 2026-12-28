@@ -1,8 +1,8 @@
 import { auth } from "../../firebase";
 import { apiUrl } from "./config";
-import { addCharacterState, addWorkspaceCharacter, createCharacterWithStates, fetchCharacterUsage, fetchTaxonomyCharacter, fetchTaxonomyWorkspaces, fetchWorkspaceCharacters, importWorkspaceSpecies, removeCharacterState, removeWorkspaceCharacter, removeWorkspaceSpecies, searchTaxonomyCharacters, updateTaxonomyCharacter } from "./taxonomy";
+import { addCharacterState, addWorkspaceCharacter, addWorkspaceCharacters, createCharacterWithStates, fetchCharacterLibrary, fetchCharacterUsage, fetchTaxonomyCharacter, fetchTaxonomyWorkspaces, fetchWorkspaceCharacters, importWorkspaceSpecies, removeCharacterState, removeWorkspaceCharacter, removeWorkspaceSpecies, searchTaxonomyCharacters, updateTaxonomyCharacter } from "./taxonomy";
 import { createTaxonomySpecimen, fetchTaxonomySpecimen, findSpecimenDuplicates, importTaxonomySpecimen, importTaxonomySpecies, lookupGbifSpecimens, searchTaxonomySpecimens, updateTaxonomySpecimen, fetchWorkspaceSpecimens, fetchWorkspaceSpecimenIdentification, putWorkspaceSpecimenIdentification, fetchSpecimenExternalTaxonomy } from "./taxonomy";
-import { createTaxonomyWorkspace, fetchSpecimenIdentificationSuggestion, updateTaxonomyWorkspace } from "./taxonomy";
+import { createSpecimenObservation, createTaxonomyWorkspace, deleteSpecimenObservation, fetchSpecimenIdentificationSuggestion, fetchWorkspaceSpecimenMatrix, updateSpecimenObservation, updateTaxonomyWorkspace } from "./taxonomy";
 
 jest.mock("../../firebase", () => ({ auth: { currentUser: null } }));
 const originalFetch = global.fetch;
@@ -20,6 +20,44 @@ test("uses the configured API URL, Firebase bearer token and cancellation signal
   expect(fetch).toHaveBeenCalledWith(apiUrl("/api/taxonomy/workspaces"), {
     headers: { Authorization: "Bearer firebase-token" }, signal: controller.signal,
   });
+});
+
+test("reads a selected workspace matrix page and species through one authenticated request", async () => {
+  const data = { workspace: { id: "9007199254740993" }, specimens: [], observations: [] };
+  fetch.mockResolvedValue({ ok: true, json: async () => data });
+  const controller = new AbortController();
+  const options = { speciesId: "9007199254740995", page: 2, pageSize: 50, signal: controller.signal };
+  expect(await fetchWorkspaceSpecimenMatrix("9007199254740993", options)).toEqual(data);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch).toHaveBeenCalledWith(apiUrl("/api/taxonomy/workspaces/9007199254740993/specimen-matrix?page=2&species_id=9007199254740995&page_size=50"), {
+    headers: { Authorization: "Bearer firebase-token" }, signal: controller.signal,
+  });
+});
+
+test("creates a new assertion for the voucher and corrects it by its own authenticated ID", async () => {
+  const fields = { numeric_min: 0, numeric_max: 0, observation_basis: "direct_exam", notes: "Zero measured" };
+  const created = { id: "9007199254740995", specimen_reference_id: "9007199254740993", character_id: "7", ...fields };
+  fetch.mockResolvedValue({ ok: true, json: async () => created });
+  await expect(createSpecimenObservation(created.specimen_reference_id, { character_id: "7", ...fields })).resolves.toEqual(created);
+  expect(fetch).toHaveBeenNthCalledWith(1, apiUrl("/api/taxonomy/specimen-references/9007199254740993/observations"), expect.objectContaining({
+    method: "POST", body: JSON.stringify({ character_id: "7", ...fields }), headers: { Authorization: "Bearer firebase-token", "Content-Type": "application/json" },
+  }));
+  fetch.mockResolvedValueOnce({ status: 403, ok: false, json: async () => ({ error: "Denied" }) });
+  await expect(updateSpecimenObservation(created.id, { notes: "Corrected" })).rejects.toMatchObject({ status: 403, message: "Only the researcher who recorded this observation can edit it." });
+  expect(fetch).toHaveBeenNthCalledWith(2, apiUrl("/api/taxonomy/specimen-observations/9007199254740995"), expect.objectContaining({
+    method: "PATCH", body: JSON.stringify({ notes: "Corrected" }),
+  }));
+});
+
+test("deletes one authenticated observation by exact ID and preserves evidence conflict details", async () => {
+  const id = "9007199254740995";
+  fetch.mockResolvedValueOnce({ status: 204 });
+  await expect(deleteSpecimenObservation(id)).resolves.toBeNull();
+  expect(fetch).toHaveBeenCalledWith(apiUrl(`/api/taxonomy/specimen-observations/${id}`), {
+    method: "DELETE", headers: { Authorization: "Bearer firebase-token" }, signal: undefined,
+  });
+  fetch.mockResolvedValueOnce({ status: 409, ok: false, json: async () => ({ error: "Protected evidence" }) });
+  await expect(deleteSpecimenObservation(id)).rejects.toMatchObject({ status: 409, message: "Protected evidence" });
 });
 
 test("does not send unauthenticated requests", async () => {
@@ -82,6 +120,8 @@ test.each([
   [() => searchTaxonomyCharacters("Thorax setae"), "/characters/search?q=Thorax%20setae"],
   [() => fetchTaxonomyCharacter("9007199254740993"), "/characters/9007199254740993"],
   [() => fetchCharacterUsage("1"), "/characters/1/usage"],
+  [() => fetchCharacterLibrary("4", { page: 2, query: "Wing length", filter: "observed", region: "Wing", sourceWorkspaceId: "9" }),
+    "/workspaces/4/character-library?filter=observed&page=2&q=Wing+length&region=Wing&source_workspace_id=9"],
 ])("character reads use authenticated taxonomy requests (%#)", async (request, path) => {
   fetch.mockResolvedValue({ ok: true, json: async () => [] });
   await request();
@@ -92,6 +132,7 @@ test.each([
   [() => createCharacterWithStates({ name: "Setae", workspace_id: "4", states: [{ name: "bare" }] }), "/characters/with-states", "POST", { name: "Setae", workspace_id: "4", states: [{ name: "bare" }] }],
   [() => updateTaxonomyCharacter("1", { description: "Definition" }), "/characters/1", "PATCH", { description: "Definition" }],
   [() => addWorkspaceCharacter("4", "1"), "/workspaces/4/characters", "POST", { character_id: "1" }],
+  [() => addWorkspaceCharacters("4", ["1", "9007199254740993"]), "/workspaces/4/characters/bulk", "POST", { character_ids: ["1", "9007199254740993"] }],
   [() => addCharacterState("1", { name: "bare", display_order: 0 }), "/characters/1/states", "POST", { name: "bare", display_order: 0 }],
 ])("character writes preserve JSON bodies and server authorization (%#)", async (request, path, method, body) => {
   fetch.mockResolvedValue({ ok: true, json: async () => ({ id: "1" }) });

@@ -1,62 +1,15 @@
 const { test, after, beforeEach } = require("node:test");
 const assert = require("node:assert/strict");
-const { spawn } = require("node:child_process");
-const readline = require("node:readline");
 const path = require("node:path");
 const { readFileSync } = require("node:fs");
+const { createTaxonomyFixture } = require("./fixtures/taxonomyRouteFixture");
 
-// Persistent in-memory SQL database supports actual transaction rollback and FK
-// checks. Only MySQL lock/last-insert syntax is adapted by the fixture worker.
-const worker = spawn("python3", [path.join(__dirname, "fixtures/taxonomy_sqlite.py")], { stdio: ["pipe", "pipe", "inherit"] });
-const pending = [];
-readline.createInterface({ input: worker.stdout }).on("line", (line) => {
-  const response = JSON.parse(line);
-  const { resolve, reject } = pending.shift();
-  if (response.error) reject(Object.assign(new Error(response.error), { code: response.code }));
-  else resolve(response.result);
-});
-worker.on("error", (error) => { while (pending.length) pending.shift().reject(error); });
-worker.on("exit", () => { while (pending.length) pending.shift().reject(new Error("SQL fixture exited")); });
-function call(action, sql, params) {
-  return new Promise((resolve, reject) => {
-    pending.push({ resolve, reject });
-    worker.stdin.write(`${JSON.stringify({ action, sql, params })}\n`);
-  });
-}
-after(() => worker.stdin.end());
-let acquired = 0;
-let released = 0;
-let injectFailure = false;
-const db = {
-  beginTransaction: () => call("begin"), commit: () => call("commit"), rollback: () => call("rollback"),
-  release: () => released++,
-  query: async (sql, params = []) => {
-    if (injectFailure && sql.startsWith("INSERT INTO observation_states")) throw new Error("Injected state insert failure");
-    return [await call("query", sql, params)];
-  },
-};
-require.cache[require.resolve("../dbTaxonomy")] = { exports: { query: (...args) => db.query(...args), getConnection: async () => { acquired++; return db; } } };
-require.cache[require.resolve("../dbGbif")] = { exports: { query: (...args) => db.query(...args) } };
-require.cache[require.resolve("../services/firebaseAdmin")] = { exports: {
-  auth: () => ({ verifyIdToken: async (token) => ({ uid: "editor", admin: token === "admin" }) }),
-} };
-const router = require("../routes/taxonomyEditing");
+const { db, connections, request, query, reset, close } = createTaxonomyFixture();
 const readRouter = require("../routes/taxonomy");
 const keyRouter = require("../routes/keys");
-beforeEach(async () => { await call("reset"); injectFailure = false; });
-function request(method, url, body, token = "admin", target = router) {
-  return new Promise((resolve) => {
-    const req = { method, url, body, query: Object.fromEntries(new URL(url, "http://local").searchParams), headers: token ? { authorization: `Bearer ${token}` } : {} };
-    const res = {
-      statusCode: 200,
-      status(code) { this.statusCode = code; return this; },
-      json(value) { resolve({ status: this.statusCode, body: value }); },
-      end() { resolve({ status: this.statusCode }); },
-    };
-    target.handle(req, res, (error) => resolve({ status: error ? 500 : 404, error }));
-  });
-}
-const query = (sql, params = []) => call("query", sql, params);
+beforeEach(() => reset());
+after(close);
+
 function assertVoucherWithoutSpecies(voucher) {
   for (const field of ["species_id", "species", "legacy_species_id", "legacy_species"]) {
     assert.equal(Object.hasOwn(voucher, field), false, field);
@@ -86,17 +39,18 @@ test("every editing endpoint is admin-only before a connection is acquired", asy
     ["PUT", "/descriptions/1/observations/1/publication-evidence"],
     ["POST", "/descriptions/1/publications"], ["DELETE", "/descriptions/1/publications/1"],
     ["POST", "/workspaces/1/species/import"], ["POST", "/characters/with-states"],
-    ["GET", "/workspaces/1/specimens"], ["GET", "/workspaces/1/specimens/1/identification"], ["PUT", "/workspaces/1/specimens/1/identification"], ["GET", "/specimen-references/1/external-taxonomy"],
+    ["GET", "/workspaces/1/specimens"], ["GET", "/workspaces/1/specimen-matrix"], ["GET", "/workspaces/1/specimens/1/identification"], ["PUT", "/workspaces/1/specimens/1/identification"], ["GET", "/specimen-references/1/external-taxonomy"],
+    ["GET", "/workspaces/1/character-library"], ["POST", "/workspaces/1/characters/bulk"],
     ["GET", "/workspaces/1/specimens/1/identification-suggestion"],
     ["POST", "/species/import"], ["POST", "/specimen-references/import"],
     ["GET", "/specimen-references/search"], ["GET", "/specimen-references/duplicates"],
   ];
-  const before = acquired;
+  const before = connections.acquired;
   for (const [method, url] of routes) {
     assert.equal((await request(method, url, {}, null)).status, 401);
     assert.equal((await request(method, url, {}, "member")).status, 403);
   }
-  assert.equal(acquired, before);
+  assert.equal(connections.acquired, before);
 });
 
 test("create and patch workspace with defaults, validation and exact BIGINT serialization", async () => {
@@ -393,16 +347,19 @@ test("numeric ranges enforce precision, type, membership and inclusive bounds", 
   assert.equal((await put(1, { state_ids: [1] }, 999)).status, 404);
 });
 
-test("failure during state replacement rolls back all changes and releases the connection", async () => {
+test("failure during state replacement rolls back all changes and releases the connection", async (t) => {
   await put(1, { state_ids: [1], notes: "Before" });
-  injectFailure = true;
+  const original = db.query;
+  t.mock.method(db, "query", async (sql, params) => {
+    if (sql.startsWith("INSERT INTO observation_states")) throw new Error("Injected state insert failure");
+    return original(sql, params);
+  });
   assert.equal((await put(1, { state_ids: [2], notes: "After" })).status, 500);
-  injectFailure = false;
   assert.deepEqual((await query("SELECT state_id FROM observation_states")).map((r) => r.state_id), [1]);
   assert.equal((await query("SELECT notes FROM character_observations"))[0].notes, "Before");
   // finally executes just after the response resolves.
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(acquired, released);
+  assert.equal(connections.acquired, connections.released);
 });
 
 test("reject invalid bodies, enums, IDs, excessive text, unknown fields and SQL injection", async () => {
@@ -424,8 +381,8 @@ async function createSpecimen() {
   assert.equal(result.status, 201);
   return result.body.id;
 }
-async function assertObservation(specimenId, values = {}) {
-  const response = await request("POST", `/specimen-references/${specimenId}/observations`, { character_id: 1, state_ids: [1], ...values });
+async function assertObservation(specimenId, values = {}, token = "admin") {
+  const response = await request("POST", `/specimen-references/${specimenId}/observations`, { character_id: 1, state_ids: [1], ...values }, token);
   assert.equal(response.status, 201, response.error?.message || JSON.stringify(response.body));
   return response.body;
 }
@@ -531,8 +488,8 @@ test("competing specimen assertions coexist with independent attribution, basis 
   const specimenId = await createSpecimen();
   await query("INSERT INTO publications (id,citation) VALUES (1,'Taxonomist A')");
   const a = await assertObservation(specimenId, { observation_basis: "publication", source_publication_id: 1, attribution_text: "Taxonomist A" });
-  const b = await assertObservation(specimenId, { state_ids: [2], observed_by_uid: "taxonomist-b", attribution_text: "Taxonomist B" });
-  const c = await assertObservation(specimenId);
+  const b = await assertObservation(specimenId, { state_ids: [2], attribution_text: "Taxonomist B" }, "other-admin");
+  const c = await assertObservation(specimenId, { state_ids: [1, 2, "2"] });
   assert.notEqual(a.id, b.id);
   assert.equal(a.observed_by_uid, null);
   assert.equal(a.source_publication.id, "1");
@@ -541,15 +498,18 @@ test("competing specimen assertions coexist with independent attribution, basis 
   assert.equal((await query("SELECT * FROM specimen_observations")).length, 3);
   assert.deepEqual(a.states.map((s) => s.id), ["1"]);
   assert.deepEqual(b.states.map((s) => s.id), ["2"]);
-  const patched = await request("PATCH", `/specimen-observations/${a.id}`, { state_ids: [1, 2, "2"], attribution_text: "A revised" });
+  assert.deepEqual(c.states.map((s) => s.id), ["1", "2"]);
+  assert.equal((await request("PATCH", `/specimen-observations/${a.id}`, { notes: "Historical record" })).status, 403);
+  assert.equal((await request("PATCH", `/specimen-observations/${b.id}`, { attribution_text: "Other researcher" })).status, 403);
+  const patched = await request("PATCH", `/specimen-observations/${c.id}`, { state_ids: [1, 2, "2"], notes: "A revised" });
   assert.equal(patched.status, 200, patched.error?.message || JSON.stringify(patched.body));
   assert.deepEqual(patched.body.states.map((s) => s.id), ["1", "2"]);
-  assert.equal(patched.body.observation_basis, "publication");
-  assert.equal(patched.body.observed_by_uid, null);
-  assert.equal((await request("PATCH", `/specimen-observations/${a.id}`, { notes: "Metadata only" })).status, 200);
-  assert.equal((await request("PATCH", `/specimen-observations/${a.id}`, { numeric_min: null })).status, 400);
-  assert.equal((await request("PATCH", `/specimen-observations/${a.id}`, { state_ids: [3] })).status, 400);
-  assert.equal((await request("PATCH", `/specimen-observations/${a.id}`, { observation_basis: "direct_exam" })).body.observed_by_uid, "editor");
+  assert.equal(patched.body.observation_basis, "direct_exam");
+  assert.equal(patched.body.observed_by_uid, "editor");
+  assert.equal(patched.body.notes, "A revised");
+  assert.equal((await request("PATCH", `/specimen-observations/${c.id}`, { notes: "Metadata only" })).status, 200);
+  assert.equal((await request("PATCH", `/specimen-observations/${c.id}`, { numeric_min: null })).status, 400);
+  assert.equal((await request("PATCH", `/specimen-observations/${c.id}`, { state_ids: [3] })).status, 400);
   assert.equal((await request("PATCH", "/characters/1", { data_type: "numeric_range" })).status, 409);
   assert.equal((await request("DELETE", "/characters/1/states/2")).status, 409);
 });
@@ -563,7 +523,7 @@ test("specimen numeric observations validate combined PATCH bounds, source exist
   assert.equal((await request("PATCH", url, { numeric_min: 2 })).status, 400);
   assert.equal((await request("PATCH", url, { numeric_max: 1 })).status, 400);
   assert.equal((await request("PATCH", url, { numeric_min: 1.7 })).body.numeric_max, 1.8);
-  for (const values of [{ state_ids: [] }, { numeric_min: "1" }, { numeric_min: 0.0000001 }, { observation_basis: "unknown" }, { source_publication_id: 999 }, { character_id: 1 }]) {
+  for (const values of [{ state_ids: [] }, { numeric_min: "1e0" }, { numeric_min: 0.0000001 }, { observation_basis: "unknown" }, { source_publication_id: 999 }, { character_id: 1 }]) {
     const status = Object.hasOwn(values, "source_publication_id") ? 404 : 400;
     assert.equal((await request("PATCH", url, values)).status, status);
   }
@@ -572,6 +532,173 @@ test("specimen numeric observations validate combined PATCH bounds, source exist
   assert.equal((await request("POST", "/specimen-references/999/observations", { character_id: 1, state_ids: [1] })).status, 404);
   assert.equal((await request("PATCH", "/specimen-observations/999", { notes: "No" })).status, 404);
   assert.equal((await request("PATCH", "/characters/2", { unit: "cm" })).status, 409);
+});
+
+test("specimen DECIMAL bounds round-trip zero, signed limits and a sixth decimal place through writes and the matrix", async () => {
+  const specimenId = await createSpecimen();
+  const post = `/specimen-references/${specimenId}/observations`;
+  const identified = await request("PUT", `/workspaces/1/specimens/${specimenId}/identification`, { species_id: "1" });
+  assert.equal(identified.status, 200);
+  const bounds = [[0, 0], [3.000001, 3.500001], [-999999.999999, 999999.999999], [null, 0.000001]];
+  const ids = [];
+  for (const [min, max] of bounds) {
+    const response = await request("POST", post, { character_id: "2", numeric_min: min, numeric_max: max });
+    assert.equal(response.status, 201);
+    assert.deepEqual([response.body.numeric_min, response.body.numeric_max], [min, max]);
+    ids.push(response.body.id);
+  }
+  const invalid = await request("PATCH", `/specimen-observations/${ids[0]}`, { numeric_max: 0.0000001 });
+  assert.equal(invalid.status, 400);
+  const response = await readMatrix(1);
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body.observations.map(({ numeric_min, numeric_max }) => [numeric_min, numeric_max]), bounds);
+});
+
+function measurementFields(row) {
+  return [row.numeric_min, row.numeric_max, row.numeric_min_decimal_places, row.numeric_max_decimal_places];
+}
+
+test("reported decimal places persist per endpoint and per independent assertion across shared matrices", async () => {
+  const specimenId = await createSpecimen();
+  for (const workspaceId of [1, 2]) {
+    assert.equal((await request("PUT", `/workspaces/${workspaceId}/specimens/${specimenId}/identification`, { species_id: "1" })).status, 200);
+  }
+  await query("INSERT INTO workspace_characters (workspace_id, character_id) VALUES (2, 2)");
+  const cases = [
+    ["3", "3", [3, 3, 0, 0]],
+    ["3.0", "3.0", [3, 3, 1, 1]],
+    ["3.00", "3.00", [3, 3, 2, 2]],
+    ["0", "0.0", [0, 0, 0, 1]],
+    ["0.00", "0.00", [0, 0, 2, 2]],
+    ["3.0", "3.50", [3, 3.5, 1, 2]],
+    ["3.2", "3.20", [3.2, 3.2, 1, 2]],
+    ["0.025000", "0.025000", [0.025, 0.025, 6, 6]],
+    ["-999999.999999", "+999999.999999", [-999999.999999, 999999.999999, 6, 6]],
+    [null, "-0.000000", [null, 0, null, 6]],
+    ["+.010", undefined, [0.01, null, 3, null]],
+    [3, 3.5, [3, 3.5, null, null]],
+  ];
+  for (const [min, max, expected] of cases) {
+    const values = { character_id: "2", numeric_min: min, ...(max === undefined ? {} : { numeric_max: max }) };
+    const response = await request("POST", `/specimen-references/${specimenId}/observations`, values);
+    assert.equal(response.status, 201, JSON.stringify(response.body));
+    assert.deepEqual(measurementFields(response.body), expected);
+  }
+  const expected = cases.map(([, , fields]) => fields);
+  const rowsFromDb = await query("SELECT * FROM specimen_observations WHERE specimen_reference_id = ? ORDER BY id", [specimenId]);
+  assert.deepEqual(rowsFromDb.map(measurementFields), expected);
+  for (const workspaceId of [1, 2]) {
+    const matrix = (await readMatrix(workspaceId)).body;
+    assert.deepEqual(matrix.observations.map(measurementFields), expected);
+    assert.equal(new Set(matrix.observations.map(({ id }) => id)).size, cases.length);
+  }
+});
+
+test("corrections preserve omitted and unchanged legacy bounds and enforce ownership and evidence protection on precision changes", async () => {
+  const specimenId = await createSpecimen();
+  const post = `/specimen-references/${specimenId}/observations`;
+  const created = await request("POST", post, { character_id: "2", numeric_min: 3, numeric_max: 3.5 });
+  assert.equal(created.status, 201);
+  const url = `/specimen-observations/${created.body.id}`;
+  assert.deepEqual(measurementFields((await request("PATCH", url, { notes: "Legacy precision" })).body), [3, 3.5, null, null]);
+  assert.deepEqual(measurementFields((await request("PATCH", url, { numeric_min: "3.00" })).body), [3, 3.5, 2, null]);
+  assert.deepEqual(measurementFields((await request("PATCH", url, { numeric_min: 3, notes: "Legacy client" })).body), [3, 3.5, 2, null]);
+  assert.deepEqual(measurementFields((await request("PATCH", url, { numeric_max: "3.500" })).body), [3, 3.5, 2, 3]);
+  assert.deepEqual(measurementFields((await request("PATCH", url, { numeric_max: 4 })).body), [3, 4, 2, null]);
+  assert.deepEqual(measurementFields((await request("PATCH", url, { numeric_min: null, numeric_max: "4.00" })).body), [null, 4, null, 2]);
+  assert.equal((await request("PATCH", url, { numeric_max: "4.0" }, "other-admin")).status, 403);
+  await linkSpecimen(specimenId);
+  await put(2, { numeric_min: 4, numeric_max: 4 });
+  assert.equal((await specimenEvidence([created.body.id], 2)).status, 200);
+  assert.equal((await request("PATCH", url, { numeric_max: "4.0" })).status, 409);
+  assert.equal((await request("PATCH", url, { numeric_max: "4.00" })).status, 200);
+  const evidence = (await detail()).body.character_observations[0].specimen_evidence[0];
+  assert.deepEqual(measurementFields(evidence), [null, 4, null, 2]);
+});
+
+test("specimen precision rejects invalid text, disallows standalone precision writes, and honors database checks", async () => {
+  const specimenId = await createSpecimen();
+  const post = `/specimen-references/${specimenId}/observations`;
+  for (const invalid of ["", "  ", ".", "3.0000000", "0.0000001", "1000000", "-1000000", "1e-6", 1000000, 0.0000001]) {
+    const response = await request("POST", post, { character_id: "2", numeric_min: invalid });
+    assert.equal(response.status, 400, JSON.stringify(invalid));
+  }
+  assert.equal((await request("POST", post, { character_id: "2", numeric_min: "3.000001", numeric_max: "3.000000" })).status, 400);
+  assert.equal((await request("POST", post, { character_id: "1", state_ids: ["1"], numeric_min: "3.0" })).status, 400);
+  const categorical = await assertObservation(specimenId, { state_ids: ["1", "2"] });
+  assert.deepEqual(measurementFields(categorical), [null, null, null, null]);
+  assert.deepEqual(categorical.states.map(({ id }) => id), ["1", "2"]);
+  const precisionKey = { numeric_min_decimal_places: 2 };
+  assert.equal((await request("PATCH", `/specimen-observations/${categorical.id}`, precisionKey)).status, 400);
+  for (const [min, max, minPlaces, maxPlaces, check] of [
+    [null, 2, 0, null, "min"], [1, 2, 7, 6, "min"], [1, 2, -1, null, "min"],
+    [1, null, null, 0, "max"], [1, 2, 0, 7, "max"], [1, 2, null, -1, "max"],
+  ]) {
+    await assert.rejects(query(`INSERT INTO specimen_observations (specimen_reference_id, character_id,
+      numeric_min, numeric_max, numeric_min_decimal_places, numeric_max_decimal_places) VALUES (?, 2, ?, ?, ?, ?)`,
+    [specimenId, min, max, minPlaces, maxPlaces]), new RegExp(`chk_specimen_observation_${check}_precision`));
+  }
+});
+
+test("publication APIs retain source relations and a basis change to direct examination clears the publication reference", async () => {
+  const specimenId = await createSpecimen();
+  await query("INSERT INTO publications (id,citation) VALUES (1,'Published specimen claim')");
+  const created = await assertObservation(specimenId, { observation_basis: "publication", source_publication_id: "1", observed_by_uid: "editor" });
+  assert.equal(created.source_publication.citation, "Published specimen claim");
+  const url = `/specimen-observations/${created.id}`;
+  const edited = await request("PATCH", url, { notes: "Figure reference" });
+  assert.equal(edited.body.source_publication_id, "1");
+  const direct = await request("PATCH", url, { observation_basis: "direct_exam" });
+  assert.equal(direct.status, 200);
+  assert.equal(direct.body.source_publication_id, null);
+  assert.equal(direct.body.source_publication, null);
+  assert.equal(direct.body.observed_by_uid, "editor");
+});
+
+test("authenticated numeric and Other observations share a voucher across workspaces without rewriting publication evidence", async () => {
+  const specimenId = await createSpecimen();
+  const post = `/specimen-references/${specimenId}/observations`;
+  const numeric = { character_id: "2", numeric_min: 0, numeric_max: 0 };
+  await query("INSERT INTO species (id, genus, species_status, working_name) VALUES (2, 'Testphora', 'work_in_progress', 'Code B')");
+  await request("PUT", `/workspaces/1/specimens/${specimenId}/identification`, { species_id: "1" });
+  await request("PUT", `/workspaces/2/specimens/${specimenId}/identification`, { species_id: "2" });
+  await query("INSERT INTO workspace_characters (workspace_id, character_id) VALUES (2, 2)");
+  await query("INSERT INTO publications (id,citation) VALUES (1,'Historical source')");
+  assert.equal((await request("POST", post, { ...numeric, observed_by_uid: "taxonomist-b" })).status, 403);
+  assert.equal((await request("POST", post, { ...numeric, observation_basis: "other", attribution_text: "  " })).status, 400);
+  assert.equal((await request("POST", post, { ...numeric, observation_basis: "publication", source_publication_id: "999" })).status, 404);
+  const direct = await request("POST", post, { ...numeric, notes: "Zero measured" });
+  const other = await request("POST", post, { ...numeric, numeric_min: 1.234567, numeric_max: 2.25,
+    observation_basis: "other", attribution_text: "Collection record supplied by curator" }, "other-admin");
+  const published = await request("POST", post, { ...numeric, observation_basis: "publication", source_publication_id: "1", notes: "Original figure" });
+  assert.equal(direct.status, 201);
+  assert.equal(other.status, 201);
+  assert.equal(published.status, 201);
+  assert.equal(direct.body.observed_by_uid, "editor");
+  assert.equal(other.body.observed_by_uid, "taxonomist-b");
+  assert.equal(other.body.attribution_text, "Collection record supplied by curator");
+  assert.deepEqual([direct.body.numeric_min, direct.body.numeric_max], [0, 0]);
+  assert.deepEqual([other.body.numeric_min, other.body.numeric_max], [1.234567, 2.25]);
+  const url = `/specimen-observations/${direct.body.id}`;
+  assert.equal((await request("PATCH", url, { observed_by_uid: "taxonomist-b" })).status, 403);
+  assert.equal((await request("DELETE", `/specimen-observations/${other.body.id}`)).status, 403);
+  assert.equal((await request("DELETE", `/specimen-references/${specimenId}`)).status, 409);
+  assert.equal((await request("PATCH", url, { notes: "Corrected note" })).status, 200);
+  await linkSpecimen(specimenId);
+  await put(2, { numeric_min: 0, numeric_max: 0 });
+  assert.equal((await specimenEvidence([direct.body.id], 2)).status, 200);
+  assert.equal((await request("PATCH", url, { numeric_min: 1, numeric_max: 1 })).status, 409);
+  const revision = (await readMatrix(1)).body;
+  const alternative = (await readMatrix(2)).body;
+  assert.equal(revision.specimens[0].workspace_identification.species_id, "1");
+  assert.equal(alternative.specimens[0].workspace_identification.species_id, "2");
+  assert.deepEqual(revision.observations, alternative.observations);
+  assert.deepEqual(revision.observations.map(({ id }) => id), [direct.body.id, other.body.id, published.body.id]);
+  assert.equal(revision.observations[0].notes, "Corrected note");
+  assert.equal(revision.observations[0].evidence_linked, true);
+  assert.equal(revision.observations[2].source_publication.citation, "Historical source");
+  assert.equal(revision.observations[2].notes, "Original figure");
+  assert.equal(revision.observations[2].observed_by_uid, null);
 });
 
 test("linked specimen evidence preserves competing descriptions and reconstructs the provenance chain", async () => {
@@ -600,10 +727,51 @@ test("linked specimen evidence preserves competing descriptions and reconstructs
   assert.deepEqual(untouched.specimen_evidence, []);
   assert.equal((await specimenEvidence([b.id])).status, 200);
   assert.equal((await query("SELECT * FROM character_observation_specimen_evidence")).length, 1);
+  assert.equal((await request("PATCH", `/specimen-observations/${b.id}`, { state_ids: [2] })).status, 200);
+  assert.equal((await request("PATCH", `/specimen-observations/${b.id}`, { state_ids: [1] })).status, 409);
+  assert.equal((await request("PATCH", `/specimen-observations/${b.id}`, { notes: "Evidence changed" })).status, 409);
+  assert.equal((await request("DELETE", `/specimen-observations/${b.id}`)).status, 409);
+  assert.equal((await specimenEvidence([])).status, 200);
   assert.equal((await request("DELETE", `/specimen-observations/${b.id}`)).status, 204);
   assert.deepEqual(await query("SELECT * FROM character_observation_specimen_evidence"), []);
   assert.equal((await query("SELECT * FROM specimen_observations")).length, 1);
   assert.deepEqual((await detail()).body.character_observations[0].states.map((s) => s.id), ["1"]);
+});
+
+test("deleting one owned observation removes only its assertion and state links in both shared matrices", async () => {
+  const specimenId = await createSpecimen();
+  for (const workspaceId of [1, 2]) {
+    const identified = await request("PUT", `/workspaces/${workspaceId}/specimens/${specimenId}/identification`, { species_id: "1" });
+    assert.equal(identified.status, 200);
+  }
+  await linkSpecimen(specimenId);
+  await put(1, { state_ids: [2], evidence_basis: "specimen" });
+  const removable = await assertObservation(specimenId, { state_ids: [1, 2] });
+  const linked = await assertObservation(specimenId, { state_ids: [2] });
+  const other = await assertObservation(specimenId, { state_ids: [1] }, "other-admin");
+  const historical = await assertObservation(specimenId, { observation_basis: "publication" });
+  assert.equal((await specimenEvidence([linked.id])).status, 200);
+
+  const deleteUrl = (id) => `/specimen-observations/${id}`;
+  assert.equal((await request("DELETE", deleteUrl(other.id))).status, 403);
+  assert.equal((await request("DELETE", deleteUrl(historical.id))).status, 403);
+  const conflict = await request("DELETE", deleteUrl(linked.id));
+  assert.equal(conflict.status, 409);
+  assert.match(conflict.body.error, /supports a species description/);
+  assert.equal((await request("DELETE", deleteUrl(removable.id))).status, 204);
+  assert.equal((await request("DELETE", deleteUrl(removable.id))).status, 404);
+
+  for (const workspaceId of [1, 2]) {
+    const response = await readMatrix(workspaceId);
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body.observations.map(({ id }) => id), [linked.id, other.id, historical.id]);
+    assert.equal(response.body.observations[0].evidence_linked, true);
+    assert.equal(response.body.specimens[0].id, specimenId);
+    assert.equal(response.body.specimens[0].workspace_identification.workspace_id, String(workspaceId));
+    assert.deepEqual(response.body.characters.find(({ id }) => id === "1").states.map(({ id }) => id), ["1", "2"]);
+  }
+  assert.deepEqual(await query("SELECT * FROM specimen_observation_states WHERE specimen_observation_id = ?", [removable.id]), []);
+  assert.deepEqual((await detail()).body.character_observations[0].specimen_evidence.map(({ id }) => id), [linked.id]);
 });
 
 test("specimen evidence rejects wrong characters, unassociated specimens and missing resources without replacing links", async () => {
@@ -650,7 +818,7 @@ test("evidence replacement and specimen state replacement roll back injected mid
   await put(1, { state_ids: [1] });
   const a = await assertObservation(specimenId);
   const b = await assertObservation(specimenId, { state_ids: [2] });
-  await specimenEvidence([a.id]);
+  await specimenEvidence([b.id]);
   await query("INSERT INTO publications (id,citation) VALUES (1,'First'),(2,'Second')");
   await request("POST", "/descriptions/1/publications", { publication_id: 1 });
   await request("POST", "/descriptions/1/publications", { publication_id: 2 });
@@ -661,11 +829,11 @@ test("evidence replacement and specimen state replacement roll back injected mid
     return original(sql, params);
   };
   try {
-    assert.equal((await specimenEvidence([b.id])).status, 500);
+    assert.equal((await specimenEvidence([a.id])).status, 500);
     assert.equal((await publicationEvidence([2])).status, 500);
     assert.equal((await request("PATCH", `/specimen-observations/${a.id}`, { state_ids: [2], notes: "Changed" })).status, 500);
   } finally { db.query = original; }
-  assert.equal((await query("SELECT specimen_observation_id FROM character_observation_specimen_evidence"))[0].specimen_observation_id, Number(a.id));
+  assert.equal((await query("SELECT specimen_observation_id FROM character_observation_specimen_evidence"))[0].specimen_observation_id, Number(b.id));
   assert.equal((await query("SELECT state_id FROM specimen_observation_states WHERE specimen_observation_id = ?", [a.id]))[0].state_id, 1);
   assert.equal((await query("SELECT notes FROM specimen_observations WHERE id = ?", [a.id]))[0].notes, null);
   assert.deepEqual((await query("SELECT publication_id FROM character_observation_publications")).map((p) => p.publication_id), [1]);
@@ -1026,7 +1194,7 @@ const specimenLookup = (q, source = "cache", token = "admin") => request("GET", 
 
 const registrySearch = (q, workspace_id) => request("GET", `/specimen-references/search?${new URLSearchParams({ q, ...(workspace_id ? { workspace_id } : {}) })}`);
 
-test("global registry search matches voucher fields and only the requested workspace's curated names", async () => {
+test("global registry matches voucher fields and either workspace's identification of a manual specimen", async () => {
   const result = await request("POST", "/specimen-references", { reference_type: "local", institution_code: "LACM", collection_code: "ENT", catalog_number: "093601", specimen_label: "Spotted voucher" });
   assert.equal(result.status, 201);
   assertVoucherWithoutSpecies(result.body);
@@ -1045,11 +1213,28 @@ test("global registry search matches voucher fields and only the requested works
     assert.equal(global.body[0].workspace_identification, null);
     assert.equal(global.body[0].observation_count, 1);
   }
-  for (const q of ["Testphora alpha", "AZ-17"]) assert.deepEqual((await registrySearch(q)).body, []);
-  assert.deepEqual((await registrySearch("ENT AZ-17", 1)).body, []);
-  assert.deepEqual((await registrySearch("Testphora alpha", 2)).body, []);
-  assert.equal((await registrySearch("LACM alpha", 1)).body[0].workspace_identification.species_id, "1");
-  assert.equal((await registrySearch("ENT AZ-17", 2)).body[0].workspace_identification.species_id, working.id);
+  for (const q of ["LACM Testphora alpha", "ENT AZ-17"]) {
+    for (const [workspace, expectedSpecies] of [[undefined, null], ["1", "1"], ["2", working.id]]) {
+      const global = await registrySearch(q, workspace);
+      assert.equal(global.status, 200, global.error?.message);
+      assert.deepEqual(global.body.map((row) => row.id), [id]);
+      assert.equal(global.body[0].workspace_identification?.species_id ?? null, expectedSpecies);
+      assert.equal(global.body[0].gbif_occurrence_key, null);
+    }
+  }
+  assert.deepEqual((await workspaceSpecimens(1, "AZ-17")).body, []);
+  assert.deepEqual((await workspaceSpecimens(2, "Testphora alpha")).body, []);
+});
+
+test("global name matches across multiple workspaces count each voucher once before limiting results", async () => {
+  const ids = Array.from({ length: 32 }, (_, index) => String(index + 1));
+  await query(`INSERT INTO specimen_references (id, reference_type) VALUES ${ids.map(() => "(?, 'local')").join(", ")}`, ids);
+  await query(`INSERT INTO workspace_specimen_identifications (workspace_id, specimen_reference_id, species_id)
+    VALUES ${ids.map(() => "(1, ?, 1), (2, ?, 1)").join(", ")}`, ids.flatMap((id) => [id, id]));
+  const { status, body } = await registrySearch("Testphora alpha", "2");
+  assert.equal(status, 200);
+  assert.deepEqual(body.map(({ id }) => id), ids.reverse().slice(0, 30));
+  assert.ok(body.every(({ workspace_identification }) => workspace_identification.workspace_id === "2"));
 });
 
 test("global registry search finds cached scientific and accepted names across candidate pages", async (t) => {
@@ -1072,7 +1257,9 @@ test("global registry search finds cached scientific and accepted names across c
   }
   assert.deepEqual((await registrySearch("ENT % KUNGAE")).body, []);
   assert.equal((await registrySearch("alpha kungae", 1)).body[0].id, id);
-  assert.deepEqual((await registrySearch("alpha kungae", 2)).body, []);
+  const crossWorkspaceMatch = (await registrySearch("alpha kungae", 2)).body[0];
+  assert.equal(crossWorkspaceMatch.id, id);
+  assert.equal(crossWorkspaceMatch.workspace_identification, null);
   assert.equal((await workspaceSpecimens(1, "kungae")).body[0].id, id);
   assert.deepEqual((await workspaceSpecimens(2, "kungae")).body, []);
   assert.equal(live.mock.callCount(), 0);
@@ -1081,6 +1268,52 @@ test("global registry search finds cached scientific and accepted names across c
   const localMatch = await registrySearch("ENT");
   assert.deepEqual(localMatch.body.map((row) => row.id), [id]);
   assert.equal(localMatch.body[0].external_taxonomy, null);
+  assert.equal((await registrySearch("Testphora alpha", 2)).body[0].id, id);
+});
+
+test("global search finds a live-imported voucher absent from cache and reuses its observations across workspaces", async (t) => {
+  const fetch = mockLive(t);
+  const imported = await request("POST", "/specimen-references/import", {
+    gbif_occurrence_key: "4021395742", workspace_id: "1", species_id: "1",
+  });
+  assert.equal(imported.status, 200, imported.error?.message);
+  const { id } = imported.body.specimen;
+  const observation = await assertObservation(id, { notes: "Keep the same observation" });
+  assert.deepEqual(await query("SELECT gbifid FROM gbif_occurrence_phoridae WHERE gbifid = ?", ["4021395742"]), []);
+  const callsAfterImport = fetch.mock.callCount();
+  for (const q of ["Testphora alpha", "LACM alpha", "4021395742"]) {
+    const result = await registrySearch(q, "2");
+    assert.equal(result.status, 200, result.error?.message);
+    assert.deepEqual(result.body.map((row) => row.id), [id]);
+    assert.equal(result.body[0].workspace_identification, null);
+    assert.equal(result.body[0].external_taxonomy, null);
+    assert.equal(result.body[0].observation_count, 1);
+  }
+  assert.equal(fetch.mock.callCount(), callsAfterImport);
+  assert.deepEqual((await workspaceSpecimens(2, "alpha")).body, []);
+  const before = await request("GET", identificationUrl(2, id));
+  assert.equal(before.body, null);
+  const suggestion = await request("GET", `/workspaces/2/specimens/${id}/identification-suggestion`);
+  assert.equal(suggestion.body.source, "workspace");
+  assert.equal(suggestion.body.species.id, "1");
+  assert.equal((await request("GET", identificationUrl(2, id))).body, null);
+
+  const working = await createWorkingSpecies();
+  assert.equal((await request("PUT", identificationUrl(2, id), { species_id: working.id })).status, 200);
+  assert.equal((await request("GET", identificationUrl(1, id))).body.species_id, "1");
+  const scoped = (await workspaceSpecimens(2, "AZ-17")).body[0];
+  assert.equal(scoped.id, id);
+  assert.equal(scoped.workspace_identification.species_id, working.id);
+  assert.equal(scoped.observation_count, 1);
+  assert.deepEqual(await query("SELECT id, notes FROM specimen_observations"), [{
+    id: Number(observation.id), notes: "Keep the same observation",
+  }]);
+  assert.equal((await query("SELECT COUNT(*) AS count FROM specimen_references"))[0].count, 1);
+
+  const lookup = await specimenLookup("4021395742", "live_gbif");
+  assert.equal(lookup.body.results[0].existing_specimen_id, id);
+  assert.equal(lookup.body.results[0].existing_specimen.id, id);
+  assert.equal(lookup.body.results[0].existing_specimen.catalog_number, imported.body.specimen.catalog_number);
 });
 
 test("cache fuzzy specimen lookup matches combinations of real schema fields", async () => {
@@ -1665,7 +1898,7 @@ test("manual creation records only a workspace interpretation and accepts WIP sp
 
 const workspaceSpecimens = (id, q = "") => request("GET", `/workspaces/${id}/specimens?${new URLSearchParams({ q })}`);
 test("an empty taxonomy database supports empty reads and the first voucher workflow", async () => {
-  await call("reset_empty");
+  await reset(false);
   assert.deepEqual(await registrySearch(""), { status: 200, body: [] });
   assert.deepEqual(await registrySearch("any voucher"), { status: 200, body: [] });
   assert.deepEqual(await request("GET", "/workspaces", undefined, "admin", readRouter), { status: 200, body: [] });
@@ -1747,4 +1980,209 @@ test("reuse through global registry or GBIF creates another workspace identifica
   assert.equal((await query("SELECT * FROM specimen_references")).length, 1);
   assert.equal((await query("SELECT * FROM workspace_specimen_identifications WHERE workspace_id=2")).length, 1);
   assert.equal((await query("SELECT * FROM workspace_species WHERE workspace_id=2 AND species_id=?", [working.id])).length, 1);
+});
+
+const readMatrix = (workspaceId, query = "") => request("GET", `/workspaces/${workspaceId}/specimen-matrix${query}`);
+
+test("character library browses exact definitions with stable pagination, text, region, and source membership filters", async () => {
+  const alternativeId = "9007199254740993";
+  await query("UPDATE characters SET anatomical_region = 'Body' WHERE id = 2");
+  await query(`INSERT INTO characters (id, name, anatomical_region, description, data_type, unit)
+    VALUES (?, 'Length', 'Wing', 'Alternative landmark', 'numeric_range', 'mm')`, [alternativeId]);
+  await query("INSERT INTO workspace_characters (workspace_id, character_id) VALUES (1, ?)", [alternativeId]);
+  const url = "/workspaces/2/character-library";
+  const browse = async (params = "") => {
+    const result = await request("GET", url + params);
+    assert.equal(result.status, 200, result.error?.message);
+    return result.body;
+  };
+  const all = await browse();
+  assert.deepEqual(all.characters.map(({ id, in_workspace }) => [id, in_workspace]),
+    [["3", false], ["2", false], [alternativeId, false], ["1", true]]);
+  assert.deepEqual(all.characters.at(-1).states.map(({ name }) => name), ["Bare", "Setose"]);
+  assert.deepEqual(all.regions, ["Body", "Wing"]);
+  assert.deepEqual(all.source_workspaces, [{ id: "1", name: "Canada" }, { id: "2", name: "USA" }]);
+  const secondPage = await browse("?q=length&page=2&page_size=1");
+  assert.deepEqual(secondPage.pagination, { page: 2, page_size: 1, total_characters: 2 });
+  assert.deepEqual(secondPage.characters.map(({ id }) => id), [alternativeId]);
+  assert.deepEqual((await browse("?q=alternative&region=Wing&source_workspace_id=1&filter=available")).characters.map(({ id }) => id), [alternativeId]);
+  assert.deepEqual((await browse("?region=Body&source_workspace_id=2")).characters, []);
+  assert.deepEqual((await browse("?q=%25")).characters, []);
+  for (const suffix of ["?filter=other", "?page=0", "?page_size=101", "?source_workspace_id=no"]) {
+    assert.equal((await request("GET", url + suffix)).status, 400);
+  }
+  assert.equal((await request("GET", "/workspaces/99/character-library")).status, 404);
+});
+
+test("character discovery counts distinct shared specimens across all pages and bulk reuse leaves evidence intact", async () => {
+  const sharedA = await createSpecimen(), sharedB = await createSpecimen(), other = await createSpecimen();
+  for (const id of [sharedA, sharedB, other]) {
+    assert.equal((await request("PUT", identificationUrl(1, id), { species_id: "1" })).status, 200);
+  }
+  for (const id of [sharedA, sharedB]) {
+    assert.equal((await request("PUT", identificationUrl(2, id), { species_id: "1" })).status, 200);
+  }
+  await request("POST", "/workspaces/1/characters", { character_id: "3" });
+  async function measure(specimenId, value, token) {
+    const result = await request("POST", `/specimen-references/${specimenId}/observations`, {
+      character_id: "2", numeric_min: value, numeric_max: value,
+    }, token);
+    assert.equal(result.status, 201, result.error?.message);
+    return result.body;
+  }
+  const first = await measure(sharedA, "3.00");
+  await measure(sharedA, "3.50", "other-admin");
+  await measure(sharedB, "4.00");
+  await measure(other, "8.00");
+  await assertObservation(sharedB, { character_id: "3", state_ids: ["3"] });
+  await assertObservation(sharedA);
+  assert.equal((await put(1, { state_ids: [1] }, 2)).status, 200);
+  const original = await detail(2);
+  assert.equal(original.status, 200);
+  const matrixBefore = await readMatrix(2, "?page_size=1");
+  assert.deepEqual(matrixBefore.body.specimens.map(({ id }) => id), [sharedA]);
+  assert.deepEqual(matrixBefore.body.characters.map(({ id }) => id), ["1"]);
+  const libraryUrl = "/workspaces/2/character-library?filter=observed";
+  const found = await request("GET", libraryUrl);
+  assert.equal(found.status, 200, found.error?.message);
+  assert.deepEqual(found.body.characters.map(({ id, observed_specimen_count }) => [id, observed_specimen_count]), [["3", 1], ["2", 2]]);
+
+  const bulk = "/workspaces/2/characters/bulk";
+  assert.equal((await request("POST", bulk, { character_ids: [] })).status, 400);
+  assert.equal((await request("POST", bulk, { character_ids: ["2", "99"] })).status, 404);
+  assert.deepEqual((await readMatrix(2)).body.characters.map(({ id }) => id), ["1"]);
+  const payload = { character_ids: ["2", "1", "3", "2"] };
+  const added = await request("POST", bulk, payload);
+  assert.equal(added.status, 200, added.error?.message);
+  assert.deepEqual(added.body, { workspace_id: "2", added_character_ids: ["2", "3"], existing_character_ids: ["1"] });
+  const retried = await request("POST", bulk, payload);
+  assert.deepEqual(retried.body, { workspace_id: "2", added_character_ids: [], existing_character_ids: ["2", "1", "3"] });
+  const matrix = (await readMatrix(2, "?page_size=1")).body;
+  assert.deepEqual(matrix.characters.map(({ id }) => id), ["3", "2", "1"]);
+  assert.ok(matrix.observations.some((row) => row.id === first.id && row.numeric_min_decimal_places === 2));
+  assert.deepEqual((await request("GET", libraryUrl)).body.characters, []);
+  assert.deepEqual(await detail(2), original);
+  assert.equal((await query("SELECT COUNT(*) AS count FROM characters"))[0].count, 3);
+  assert.equal((await query("SELECT COUNT(*) AS count FROM character_states"))[0].count, 3);
+  assert.equal((await query("SELECT COUNT(*) AS count FROM specimen_observations"))[0].count, 6);
+  assert.equal((await query("SELECT COUNT(*) AS count FROM workspace_specimen_identifications"))[0].count, 5);
+});
+
+test("specimen matrix selects workspace axes and preserves global assertions and their provenance", async (t) => {
+  const sharedId = "9007199254740993";
+  const alternativeId = "9007199254740995";
+  await query(`INSERT INTO species (id, genus, species_status, working_name) VALUES
+    (2, 'Testphora', 'work_in_progress', 'Code B'), (3, 'Testphora', 'work_in_progress', 'Unscored species')`);
+  await query("INSERT INTO workspace_species (workspace_id, species_id) VALUES (2, 2), (2, 3)");
+  await query(`INSERT INTO specimen_references (id, reference_type, gbif_occurrence_key, institution_code, collection_code, catalog_number)
+    VALUES (?, 'gbif', 7654, 'TST', 'ENT', '0042'), (10, 'local', NULL, 'TST', 'ENT', '0043'),
+      (11, 'local', NULL, 'TST', 'ENT', '0044'), (12, 'local', NULL, 'TST', 'ENT', '0045')`, [sharedId]);
+  await query(`INSERT INTO workspace_specimen_identifications (workspace_id, specimen_reference_id, species_id, notes)
+    VALUES (1, ?, 1, 'First interpretation'), (2, ?, 2, 'Second interpretation'), (1, 10, 1, NULL), (2, 11, 2, NULL)`, [sharedId, sharedId]);
+  await query("INSERT INTO characters (id, name, description) VALUES (?, 'Setae', 'Alternative state boundaries')", [alternativeId]);
+  await query("INSERT INTO character_states (id, character_id, name) VALUES (4, ?, 'Intermediate')", [alternativeId]);
+  await query("INSERT INTO workspace_characters (workspace_id, character_id, display_order) VALUES (2, ?, 0), (2, 2, 1)", [alternativeId]);
+  await query("INSERT INTO publications (id, short_label, citation, doi) VALUES (1, 'Researcher 2024', 'Example citation', '10.1000/test')");
+  await query(`INSERT INTO specimen_observations (id, specimen_reference_id, character_id, numeric_min, numeric_max,
+      observation_basis, observed_by_uid, attribution_text, source_publication_id, notes)
+    VALUES (30, ?, 1, NULL, NULL, 'direct_exam', 'user-a', 'Researcher A', NULL, 'First note'),
+      (31, ?, 1, NULL, NULL, 'publication', NULL, 'Researcher B', 1, 'Second note'),
+      (32, ?, 2, 0, 0, 'direct_exam', 'user-b', NULL, NULL, NULL),
+      (33, 10, 2, 2.1, 2.6, 'direct_exam', 'user-b', NULL, NULL, NULL),
+      (34, 12, 1, NULL, NULL, 'other', NULL, NULL, NULL, NULL),
+      (35, ?, 3, NULL, NULL, 'other', NULL, NULL, NULL, NULL)`, [sharedId, sharedId, sharedId, sharedId]);
+  await query(`INSERT INTO specimen_observation_states (specimen_observation_id, character_id, state_id)
+    VALUES (30, 1, 1), (30, 1, 2), (31, 1, 2), (34, 1, 2), (35, 3, 3)`);
+  assert.equal((await put(2, { numeric_min: 123, numeric_max: 456 })).status, 200);
+
+  const live = t.mock.method(global, "fetch", async () => { throw new Error("Unexpected external request"); });
+  const cache = t.mock.method(require("../dbGbif"), "query", async () => { throw new Error("Unexpected GBIF snapshot query"); });
+  const sql = t.mock.method(db, "query");
+  const first = await readMatrix(1);
+  assert.equal(first.status, 200);
+  assert.ok(sql.mock.callCount() <= 9, "loads the matrix in batched queries");
+  const second = await readMatrix(2);
+  assert.equal(second.status, 200);
+  assert.deepEqual(first.body.workspace, { id: "1", name: "Canada" });
+  assert.deepEqual(second.body.workspace, { id: "2", name: "USA" });
+  assert.deepEqual(first.body.specimens.map(({ id }) => id), ["10", sharedId]);
+  assert.deepEqual(second.body.specimens.map(({ id }) => id), ["11", sharedId]);
+  assert.equal(first.body.specimens[1].workspace_identification.species.specific_epithet, "alpha");
+  assert.equal(second.body.specimens[1].workspace_identification.species.working_name, "Code B");
+  assert.equal(second.body.specimens[1].workspace_identification.species.species_status, "work_in_progress");
+  assert.equal(second.body.specimens[1].workspace_identification.notes, "Second interpretation");
+  assertVoucherWithoutSpecies(second.body.specimens[1]);
+  assert.deepEqual(first.body.characters.map(({ id }) => id), ["1", "2"]);
+  assert.deepEqual(second.body.characters.map(({ id, name }) => [id, name]), [["1", "Setae"], [alternativeId, "Setae"], ["2", "Length"]]);
+  assert.equal(second.body.characters[1].states[0].name, "Intermediate");
+  assert.equal(second.body.characters[2].unit, "mm");
+  assert.deepEqual(second.body.observations, first.body.observations.filter(({ specimen_reference_id }) => specimen_reference_id === sharedId));
+  assert.deepEqual(first.body.observations.map(({ id }) => id), ["30", "31", "32", "33"]);
+  const [direct, fromPublication, zero, range] = first.body.observations;
+  assert.deepEqual(direct.state_ids, ["1", "2"]);
+  assert.deepEqual(fromPublication.state_ids, ["2"]);
+  assert.equal(direct.observed_by_uid, "user-a");
+  assert.equal(direct.attribution_text, "Researcher A");
+  assert.equal(direct.notes, "First note");
+  assert.ok(direct.created_at && direct.updated_at);
+  assert.equal(fromPublication.observation_basis, "publication");
+  assert.equal(fromPublication.source_publication_id, "1");
+  assert.equal(fromPublication.source_publication.citation, "Example citation");
+  assert.deepEqual([zero.numeric_min, zero.numeric_max], [0, 0]);
+  assert.deepEqual([range.numeric_min, range.numeric_max], [2.1, 2.6]);
+
+  assert.deepEqual(second.body.species.map(({ id }) => id), ["2", "3", "1"]);
+  const wip = (await readMatrix(2, "?species_id=2")).body;
+  assert.deepEqual(wip.specimens.map(({ id }) => id), ["11", sharedId]);
+  assert.deepEqual(wip.observations, second.body.observations);
+  for (const speciesId of ["1", "3"]) {
+    const filtered = await readMatrix(2, `?species_id=${speciesId}`);
+    assert.equal(filtered.status, 200);
+    assert.deepEqual(filtered.body.specimens, []);
+    assert.deepEqual(filtered.body.observations, []);
+    assert.equal(filtered.body.pagination.total_specimens, 0);
+  }
+  assert.equal(live.mock.callCount(), 0);
+  assert.equal(cache.mock.callCount(), 0);
+});
+
+test("matrix pagination exposes every specimen beyond the manager limit and validates its parameters", async () => {
+  await query(`WITH RECURSIVE voucher(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM voucher WHERE id < 36)
+    INSERT INTO specimen_references (id, reference_type) SELECT id, 'local' FROM voucher`);
+  await query("INSERT INTO workspace_specimen_identifications (workspace_id, specimen_reference_id, species_id) SELECT 1, id, 1 FROM specimen_references");
+  await query("INSERT INTO specimen_observations (id, specimen_reference_id, character_id, numeric_max) VALUES (1, 36, 2, 0)");
+  const first = (await readMatrix(1)).body;
+  const second = (await readMatrix(1, "?page=2")).body;
+  assert.deepEqual(first.pagination, { page: 1, page_size: 25, total_specimens: 36 });
+  assert.deepEqual(second.pagination, { page: 2, page_size: 25, total_specimens: 36 });
+  assert.deepEqual([...first.specimens, ...second.specimens].map(({ id }) => id), Array.from({ length: 36 }, (_, index) => String(index + 1)));
+  assert.deepEqual(first.observations, []);
+  assert.equal(second.observations[0].specimen_reference_id, "36");
+  assert.equal(second.observations[0].numeric_min, null);
+  assert.equal(second.observations[0].numeric_max, 0);
+  assert.equal((await workspaceSpecimens(1)).body.length, 30);
+  assert.equal((await readMatrix(1, "?page_size=100")).body.specimens.length, 36);
+  assert.deepEqual((await readMatrix(1, "?page=3")).body.specimens, []);
+  for (const invalid of ["?page=0", "?page=1.5", "?page=4294967296", "?page_size=101", "?page_size=0", "?species_id=invalid"]) {
+    assert.equal((await readMatrix(1, invalid)).status, 400);
+  }
+  assert.equal((await readMatrix("18446744073709551616")).status, 400);
+  assert.equal((await readMatrix(999)).status, 404);
+});
+
+test("matrix handles missing specimens, missing characters and a workspace without either", async () => {
+  await query("INSERT INTO workspaces (id, name) VALUES (3, 'Rows only'), (4, 'Empty')");
+  await query("INSERT INTO specimen_references (id, reference_type) VALUES (1, 'local')");
+  await query("INSERT INTO workspace_specimen_identifications (workspace_id, specimen_reference_id, species_id) VALUES (3, 1, 1)");
+  const [columnsOnly, rowsOnly, empty] = await Promise.all([readMatrix(1), readMatrix(3), readMatrix(4)]);
+  for (const result of [columnsOnly, rowsOnly, empty]) {
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body.observations, []);
+  }
+  assert.equal(columnsOnly.body.specimens.length, 0);
+  assert.equal(columnsOnly.body.characters.length, 2);
+  assert.equal(rowsOnly.body.specimens.length, 1);
+  assert.equal(rowsOnly.body.characters.length, 0);
+  assert.equal(empty.body.specimens.length, 0);
+  assert.equal(empty.body.characters.length, 0);
 });

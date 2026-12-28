@@ -2,10 +2,10 @@ import React from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useOutletContext } from "react-router-dom";
 import CharacterManager from "./CharacterManager";
-import { addCharacterState, addWorkspaceCharacter, createCharacterWithStates, fetchCharacterUsage, fetchTaxonomyCharacter, fetchWorkspaceCharacters, removeCharacterState, removeWorkspaceCharacter, searchTaxonomyCharacters, updateTaxonomyCharacter } from "../../utils/api/taxonomy";
+import { addCharacterState, addWorkspaceCharacter, addWorkspaceCharacters, createCharacterWithStates, fetchCharacterLibrary, fetchCharacterUsage, fetchTaxonomyCharacter, fetchWorkspaceCharacters, removeCharacterState, removeWorkspaceCharacter, searchTaxonomyCharacters, updateTaxonomyCharacter } from "../../utils/api/taxonomy";
 
 jest.mock("react-router-dom", () => ({ ...jest.requireActual("react-router-dom"), useOutletContext: jest.fn() }));
-jest.mock("../../utils/api/taxonomy", () => ({ addCharacterState: jest.fn(), addWorkspaceCharacter: jest.fn(), createCharacterWithStates: jest.fn(), fetchCharacterUsage: jest.fn(), fetchTaxonomyCharacter: jest.fn(), fetchWorkspaceCharacters: jest.fn(), removeCharacterState: jest.fn(), removeWorkspaceCharacter: jest.fn(), searchTaxonomyCharacters: jest.fn(), updateTaxonomyCharacter: jest.fn() }));
+jest.mock("../../utils/api/taxonomy", () => ({ addCharacterState: jest.fn(), addWorkspaceCharacter: jest.fn(), addWorkspaceCharacters: jest.fn(), createCharacterWithStates: jest.fn(), fetchCharacterLibrary: jest.fn(), fetchCharacterUsage: jest.fn(), fetchTaxonomyCharacter: jest.fn(), fetchWorkspaceCharacters: jest.fn(), removeCharacterState: jest.fn(), removeWorkspaceCharacter: jest.fn(), searchTaxonomyCharacters: jest.fn(), updateTaxonomyCharacter: jest.fn() }));
 
 // Ant Design portal/form interactions can take longer than Jest's default 5s on CI.
 jest.setTimeout(15000);
@@ -15,12 +15,19 @@ const categorical = { id: "1", name: "Anepisternal setae", description: "Setatio
 const numeric = { id: "2", name: "Body length", anatomical_region: "General", data_type: "numeric_range", unit: "mm", visibility: "private", display_order: 1, states: [] };
 const usage = { workspace_count: 2, specimen_observation_count: 24, description_observation_count: 7, key_count: 2,
   states: [{ id: "11", specimen_observation_count: 2, description_observation_count: 1 }, { id: "12", specimen_observation_count: 0, description_observation_count: 0 }] };
+const wing = { ...numeric, id: "3", name: "Wing length", anatomical_region: "Wing", in_workspace: false, observed_specimen_count: 7 };
+const alternativeWing = { ...wing, id: "9007199254740993", description: "Alternative endpoints", observed_specimen_count: 2 };
+const library = (characters, page = 1, total = characters.length) => ({
+  characters, regions: ["Thorax", "Wing"], source_workspaces: [{ id: "9", name: "Reference workspace" }],
+  pagination: { page, page_size: 2, total_characters: total },
+});
 const computed = window.getComputedStyle;
 beforeEach(() => {
   window.matchMedia = jest.fn().mockImplementation((query) => ({ matches: false, media: query, addListener: jest.fn(), removeListener: jest.fn(), addEventListener: jest.fn(), removeEventListener: jest.fn() }));
   jest.spyOn(window, "getComputedStyle").mockImplementation((node) => computed(node));
   useOutletContext.mockReturnValue({ currentWorkspace: { id: "4", name: "Canada" } });
   fetchWorkspaceCharacters.mockResolvedValue([categorical, numeric]);
+  fetchCharacterLibrary.mockResolvedValue(library([]));
   searchTaxonomyCharacters.mockResolvedValue([]);
   fetchTaxonomyCharacter.mockResolvedValue(categorical);
   fetchCharacterUsage.mockResolvedValue(usage);
@@ -34,10 +41,11 @@ beforeEach(() => {
 afterEach(() => jest.restoreAllMocks());
 
 async function openAdd() {
-  render(<CharacterManager />);
+  const mounted = render(<CharacterManager />);
   const button = screen.getByRole("button", { name: "Add character" });
   await waitFor(() => expect(button).not.toBeDisabled());
   fireEvent.click(button);
+  return mounted;
 }
 async function openEditor() {
   render(<CharacterManager />);
@@ -58,36 +66,97 @@ test("workspace table shows global categorical states and numeric units", async 
   expect(fetchWorkspaceCharacters).toHaveBeenCalledWith("4", expect.objectContaining({ signal: expect.any(AbortSignal) }));
 });
 
-test("global library search is debounced and reuse adds only membership", async () => {
-  searchTaxonomyCharacters.mockResolvedValue([categorical, { ...numeric, id: "3", name: "Wing length" }]);
+test("browses from an empty query and preserves multiple exact IDs across pages and filters", async () => {
+  const member = { ...categorical, in_workspace: true, observed_specimen_count: 0 };
+  fetchCharacterLibrary.mockImplementation(async (_, { query, page }) => {
+    if (query) return library([wing, alternativeWing]);
+    return page === 1 ? library([member, wing], 1, 3) : library([alternativeWing], 2, 3);
+  });
+  addWorkspaceCharacters.mockResolvedValue({ added_character_ids: [wing.id, alternativeWing.id], existing_character_ids: [] });
   await openAdd();
-  const input = screen.getByLabelText("Search global characters");
-  fireEvent.change(input, { target: { value: "Wi" } });
-  fireEvent.change(input, { target: { value: "Wing" } });
-  expect(searchTaxonomyCharacters).not.toHaveBeenCalled();
   const modal = within(screen.getByRole("dialog"));
-  await modal.findByText("Wing length");
-  expect(searchTaxonomyCharacters).toHaveBeenCalledTimes(1);
-  expect(searchTaxonomyCharacters.mock.calls[0][0]).toBe("Wing");
+  expect(await modal.findByText("Wing length")).toBeInTheDocument();
+  expect(modal.getByRole("button", { name: "Browse existing characters" })).toBeEnabled();
+  expect(fetchCharacterLibrary).toHaveBeenCalledWith("4", expect.objectContaining({ query: "", page: 1, filter: "all" }));
   expect(modal.getByText("Already in this workspace")).toBeInTheDocument();
   expect(modal.getByText(categorical.description)).toBeInTheDocument();
-  expect(modal.getAllByRole("button", { name: "Add existing character" })[0]).toBeDisabled();
-  fireEvent.click(modal.getAllByRole("button", { name: "Add existing character" })[1]);
-  expect(await screen.findByText("Wing length added to workspace.")).toBeInTheDocument();
-  expect(addWorkspaceCharacter).toHaveBeenCalledWith("4", "3");
+  expect(modal.getByLabelText("Select Anepisternal setae (#1)")).toBeDisabled();
+  expect(within(modal.getByText("Wing length").closest("tr")).getByText("7")).toBeInTheDocument();
+  fireEvent.click(modal.getByLabelText("Select all on this page"));
+  expect(modal.getByLabelText("Select Wing length (#3)")).toBeChecked();
+  fireEvent.click(modal.getByTitle("2"));
+  const alternative = await modal.findByLabelText(`Select Wing length (#${alternativeWing.id})`);
+  expect(modal.getByText("1 selected")).toBeInTheDocument();
+  fireEvent.click(alternative);
+  expect(modal.getByText("2 selected")).toBeInTheDocument();
+
+  const input = modal.getByLabelText("Search global characters");
+  fireEvent.change(input, { target: { value: "Wi" } });
+  fireEvent.change(input, { target: { value: "Wing" } });
+  expect(await modal.findByLabelText("Select Wing length (#3)")).toBeChecked();
+  expect(modal.getByLabelText(`Select Wing length (#${alternativeWing.id})`)).toBeChecked();
+  expect(fetchCharacterLibrary).not.toHaveBeenCalledWith("4", expect.objectContaining({ query: "Wi" }));
+  expect(fetchCharacterLibrary).toHaveBeenLastCalledWith("4", expect.objectContaining({ query: "Wing", page: 1 }));
+
+  async function filter(label, option) {
+    fireEvent.mouseDown(modal.getByLabelText(label));
+    fireEvent.click(await screen.findByRole("option", { name: option }));
+  }
+  await filter("Anatomical region", "Wing");
+  await filter("Used in workspace", "Reference workspace");
+  await filter("Availability", "With observations and available to add");
+  await waitFor(() => expect(fetchCharacterLibrary).toHaveBeenLastCalledWith("4", expect.objectContaining({
+    query: "Wing", page: 1, filter: "observed", region: "Wing", sourceWorkspaceId: "9",
+  })));
+  expect(modal.getByText("2 selected")).toBeInTheDocument();
+  fireEvent.click(modal.getByRole("button", { name: "Add selected characters" }));
+  expect(await screen.findByText("Added 2 characters to this workspace.")).toBeInTheDocument();
+  expect(addWorkspaceCharacters).toHaveBeenCalledWith("4", [wing.id, alternativeWing.id], expect.objectContaining({ signal: expect.any(AbortSignal) }));
+  await waitFor(() => expect(fetchWorkspaceCharacters).toHaveBeenCalledTimes(2));
+  expect(addWorkspaceCharacter).not.toHaveBeenCalled();
   expect(createCharacterWithStates).not.toHaveBeenCalled();
 });
 
-test("duplicate membership conflict is verified before reporting success", async () => {
-  searchTaxonomyCharacters.mockResolvedValue([{ ...numeric, id: "3", name: "Wing length" }]);
-  addWorkspaceCharacter.mockRejectedValue(Object.assign(new Error("Duplicate membership"), { status: 409 }));
+test("bulk reuse preserves the selection on failure and handles a membership added concurrently", async () => {
+  fetchCharacterLibrary.mockResolvedValue(library([wing]));
+  addWorkspaceCharacters.mockRejectedValueOnce(new Error("Temporary error"))
+    .mockResolvedValueOnce({ added_character_ids: [], existing_character_ids: [wing.id] });
   await openAdd();
-  fireEvent.change(screen.getByLabelText("Search global characters"), { target: { value: "Wing" } });
-  await within(screen.getByRole("dialog")).findByText("Wing length");
-  fetchWorkspaceCharacters.mockResolvedValue([categorical, { ...numeric, id: "3" }]);
-  fireEvent.click(screen.getByRole("button", { name: "Add existing character" }));
-  expect(await screen.findByText("Wing length added to workspace.")).toBeInTheDocument();
+  const selection = await screen.findByLabelText("Select Wing length (#3)");
+  fireEvent.click(selection);
+  const add = screen.getByLabelText("Add selected characters");
+  fireEvent.click(add);
+  expect(await screen.findByText("Temporary error")).toBeInTheDocument();
+  expect(selection).toBeChecked();
+  const retry = screen.getByLabelText("Add selected characters");
+  await waitFor(() => expect(retry).toBeEnabled());
+  fireEvent.click(retry);
+  expect(await screen.findByText("The selected characters are already in this workspace.")).toBeInTheDocument();
+  expect(addWorkspaceCharacters).toHaveBeenCalledTimes(2);
   expect(createCharacterWithStates).not.toHaveBeenCalled();
+});
+
+test("switching workspaces discards a stale library response and selection", async () => {
+  let resolveSearch;
+  fetchCharacterLibrary.mockResolvedValueOnce(library([wing]))
+    .mockReturnValueOnce(new Promise((resolve) => { resolveSearch = resolve; }))
+    .mockResolvedValueOnce(library([alternativeWing]));
+  const mounted = await openAdd();
+  fireEvent.click(await screen.findByLabelText("Select Wing length (#3)"));
+  fireEvent.change(screen.getByLabelText("Search global characters"), { target: { value: "Old workspace query" } });
+  await waitFor(() => expect(fetchCharacterLibrary).toHaveBeenCalledTimes(2));
+  const signal = fetchCharacterLibrary.mock.calls[1][1].signal;
+  useOutletContext.mockReturnValue({ currentWorkspace: { id: "5", name: "USA" } });
+  mounted.rerender(<CharacterManager />);
+  expect(signal.aborted).toBe(true);
+  const open = screen.getByRole("button", { name: "Add character" });
+  await waitFor(() => expect(open).toBeEnabled());
+  fireEvent.click(open);
+  expect(await screen.findByText("Alternative endpoints")).toBeInTheDocument();
+  await act(async () => resolveSearch(library([{ ...wing, name: "Stale result" }])));
+  expect(screen.queryByText("Stale result")).not.toBeInTheDocument();
+  expect(screen.getByText("0 selected")).toBeInTheDocument();
+  expect(fetchCharacterLibrary).toHaveBeenLastCalledWith("5", expect.objectContaining({ query: "", filter: "all" }));
 });
 
 test("categorical creation sends ordered state definitions in one atomic request", async () => {
@@ -203,11 +272,9 @@ test("workspace and usage failures have retry paths and do not expose an unguard
 });
 
 test("global character search failures can be retried", async () => {
+  fetchCharacterLibrary.mockRejectedValueOnce(new Error("Search unavailable")).mockResolvedValueOnce(library([categorical]));
   await openAdd();
-  searchTaxonomyCharacters.mockRejectedValueOnce(new Error("Search unavailable"));
-  fireEvent.change(screen.getByLabelText("Search global characters"), { target: { value: "Thorax" } });
   expect(await screen.findByText("Search unavailable")).toBeInTheDocument();
-  searchTaxonomyCharacters.mockResolvedValue([categorical]);
   fireEvent.click(screen.getByRole("button", { name: "Retry search" }));
   expect(await within(screen.getByRole("dialog")).findByText(categorical.description)).toBeInTheDocument();
 });

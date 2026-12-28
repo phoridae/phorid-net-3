@@ -3,7 +3,7 @@
 -- https://www.phpmyadmin.net/
 --
 -- Host: localhost:3306
--- Generation Time: Dec 04, 2026 at 11:01 AM
+-- Generation Time: Dec 24, 2026 at 08:33 AM
 -- Server version: 10.5.27-MariaDB-cll-lve
 -- PHP Version: 8.1.34
 
@@ -40,6 +40,18 @@ CREATE TABLE `characters` (
   `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+--
+-- Dumping data for table `characters`
+--
+
+INSERT INTO `characters` (`id`, `name`, `description`, `anatomical_region`, `data_type`, `unit`, `created_by_uid`, `visibility`, `created_at`, `updated_at`) VALUES
+(31, 'Anepisternal setae', NULL, NULL, 'categorical', NULL, 'FQuQCTnfiwYVRnhTai66vqnA9L73', 'shared', '2026-12-06 17:54:09', '2026-12-06 17:54:09'),
+(32, 'Frons color', NULL, NULL, 'categorical', NULL, 'FQuQCTnfiwYVRnhTai66vqnA9L73', 'private', '2026-12-06 17:54:56', '2026-12-06 17:54:56'),
+(33, 'Scutellar setae', NULL, NULL, 'categorical', NULL, 'FQuQCTnfiwYVRnhTai66vqnA9L73', 'shared', '2026-12-06 17:56:28', '2026-12-06 17:56:28'),
+(34, 'Body length', NULL, NULL, 'numeric_range', 'mm', 'FQuQCTnfiwYVRnhTai66vqnA9L73', 'shared', '2026-12-06 17:56:50', '2026-12-06 17:56:50'),
+(35, 'Wing length', NULL, NULL, 'numeric_range', 'mm', 'FQuQCTnfiwYVRnhTai66vqnA9L73', 'shared', '2026-12-06 17:57:25', '2026-12-06 17:57:25'),
+(36, 'Anepisternal setae', NULL, NULL, 'categorical', NULL, 'FQuQCTnfiwYVRnhTai66vqnA9L73', 'shared', '2026-12-06 18:16:59', '2026-12-06 18:16:59');
+
 -- --------------------------------------------------------
 
 --
@@ -52,11 +64,13 @@ CREATE TABLE `character_observations` (
   `character_id` bigint(20) UNSIGNED NOT NULL,
   `numeric_min` decimal(12,6) DEFAULT NULL,
   `numeric_max` decimal(12,6) DEFAULT NULL,
+  `numeric_min_decimal_places` tinyint(3) UNSIGNED DEFAULT NULL,
+  `numeric_max_decimal_places` tinyint(3) UNSIGNED DEFAULT NULL,
   `evidence_basis` enum('unspecified','specimen','publication','mixed','taxonomic_judgment') NOT NULL DEFAULT 'unspecified',
   `notes` text DEFAULT NULL,
   `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
   `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ;
 
 -- --------------------------------------------------------
 
@@ -102,6 +116,23 @@ CREATE TABLE `character_states` (
   `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
   `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+--
+-- Dumping data for table `character_states`
+--
+
+INSERT INTO `character_states` (`id`, `character_id`, `name`, `description`, `display_order`, `created_at`, `updated_at`) VALUES
+(40, 31, 'bare', NULL, 0, '2026-12-06 17:54:09', '2026-12-06 17:54:09'),
+(41, 31, 'small setulae', NULL, 1, '2026-12-06 17:54:09', '2026-12-06 17:54:09'),
+(42, 31, 'large seta with small setulae', NULL, 2, '2026-12-06 17:54:09', '2026-12-06 17:54:09'),
+(43, 32, 'yellow', NULL, 0, '2026-12-06 17:54:56', '2026-12-06 17:54:56'),
+(44, 32, 'brown', NULL, 1, '2026-12-06 17:54:56', '2026-12-06 17:54:56'),
+(45, 33, 'two', NULL, 0, '2026-12-06 17:56:28', '2026-12-06 17:56:28'),
+(46, 33, 'four', NULL, 1, '2026-12-06 17:56:28', '2026-12-06 17:56:28'),
+(47, 36, 'bare', NULL, 0, '2026-12-06 18:16:59', '2026-12-06 18:16:59'),
+(48, 36, 'small setulae', NULL, 1, '2026-12-06 18:16:59', '2026-12-06 18:16:59'),
+(49, 36, 'large seta with small setulae', NULL, 2, '2026-12-06 18:16:59', '2026-12-06 18:16:59'),
+(50, 36, 'two large setae and no small setulae', NULL, 3, '2026-12-06 18:16:59', '2026-12-06 18:16:59');
 
 -- --------------------------------------------------------
 
@@ -240,6 +271,18 @@ CREATE TABLE `species` (
   `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+--
+-- Dumping data for table `species`
+--
+
+INSERT INTO `species` (`id`, `gbif_taxon_key`, `col_xr_taxon_key`, `genus`, `specific_epithet`, `species_status`, `working_name`, `notes`, `created_at`, `updated_at`) VALUES
+(31, 9352132, '8CYB5', 'Myriophora', 'kungae', 'published', NULL, NULL, '2026-12-04 21:17:43', '2026-12-04 21:17:43'),
+(32, 9324720, '8CYBY', 'Myriophora', 'smithi', 'published', NULL, NULL, '2026-12-04 21:18:10', '2026-12-04 21:18:10'),
+(33, 9608828, '8CYC6', 'Myriophora', 'wellsorum', 'published', NULL, NULL, '2026-12-04 21:18:35', '2026-12-04 21:18:35'),
+(34, NULL, NULL, 'Myriophora', 'sp. TEST-01', 'work_in_progress', NULL, NULL, '2026-12-04 21:29:40', '2026-12-04 21:29:40'),
+(35, NULL, NULL, 'Myriophora', 'AlternativeToWellsorum', 'work_in_progress', NULL, NULL, '2026-12-06 18:15:17', '2026-12-06 18:15:17'),
+(36, 9590847, '8CY9W', 'Myriophora', 'harwoodi', 'published', NULL, NULL, '2026-12-06 18:39:57', '2026-12-06 18:39:57');
+
 -- --------------------------------------------------------
 
 --
@@ -275,6 +318,8 @@ CREATE TABLE `specimen_observations` (
   `character_id` bigint(20) UNSIGNED NOT NULL,
   `numeric_min` decimal(12,6) DEFAULT NULL,
   `numeric_max` decimal(12,6) DEFAULT NULL,
+  `numeric_min_decimal_places` tinyint(3) UNSIGNED DEFAULT NULL,
+  `numeric_max_decimal_places` tinyint(3) UNSIGNED DEFAULT NULL,
   `observation_basis` enum('direct_exam','publication','other') NOT NULL DEFAULT 'direct_exam',
   `observed_by_uid` varchar(128) DEFAULT NULL,
   `attribution_text` varchar(255) DEFAULT NULL,
@@ -283,6 +328,28 @@ CREATE TABLE `specimen_observations` (
   `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
   `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()
 ) ;
+
+--
+-- Dumping data for table `specimen_observations`
+--
+
+INSERT INTO `specimen_observations` (`id`, `specimen_reference_id`, `character_id`, `numeric_min`, `numeric_max`, `numeric_min_decimal_places`, `numeric_max_decimal_places`, `observation_basis`, `observed_by_uid`, `attribution_text`, `source_publication_id`, `notes`, `created_at`, `updated_at`) VALUES
+(17, 21, 31, NULL, NULL, NULL, NULL, 'direct_exam', 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, NULL, NULL, '2026-12-15 02:59:12', '2026-12-15 02:59:12'),
+(18, 22, 31, NULL, NULL, NULL, NULL, 'direct_exam', 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, NULL, NULL, '2026-12-15 02:59:29', '2026-12-15 02:59:29'),
+(19, 23, 31, NULL, NULL, NULL, NULL, 'direct_exam', 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, NULL, NULL, '2026-12-15 02:59:39', '2026-12-15 02:59:39'),
+(20, 24, 31, NULL, NULL, NULL, NULL, 'direct_exam', 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, NULL, NULL, '2026-12-15 02:59:46', '2026-12-15 02:59:46'),
+(21, 24, 31, NULL, NULL, NULL, NULL, 'direct_exam', 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, NULL, NULL, '2026-12-15 03:00:00', '2026-12-15 03:00:00'),
+(22, 21, 32, NULL, NULL, NULL, NULL, 'direct_exam', 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, NULL, NULL, '2026-12-15 03:00:49', '2026-12-15 03:01:17'),
+(23, 21, 32, NULL, NULL, NULL, NULL, 'direct_exam', 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, NULL, NULL, '2026-12-15 03:01:29', '2026-12-15 03:01:29'),
+(24, 21, 34, 2.400000, 2.400000, NULL, NULL, 'direct_exam', 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, NULL, NULL, '2026-12-15 03:02:08', '2026-12-15 03:02:08'),
+(25, 21, 35, 4.000000, 5.600000, NULL, NULL, 'direct_exam', 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, NULL, NULL, '2026-12-15 03:02:37', '2026-12-15 03:03:17'),
+(26, 21, 33, NULL, NULL, NULL, NULL, 'direct_exam', 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, NULL, 'some notes', '2026-12-15 03:02:56', '2026-12-15 03:02:56'),
+(27, 22, 32, NULL, NULL, NULL, NULL, 'direct_exam', 'FQuQCTnfiwYVRnhTai66vqnA9L73', 'testing attribution', NULL, NULL, '2026-12-15 03:03:55', '2026-12-15 03:03:55'),
+(28, 21, 34, 2.600000, 2.600000, NULL, NULL, 'direct_exam', 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, NULL, NULL, '2026-12-15 03:06:38', '2026-12-15 03:06:38'),
+(30, 22, 35, 4.990000, 5.000000, NULL, NULL, 'direct_exam', 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, NULL, NULL, '2026-12-15 03:34:03', '2026-12-15 03:34:03'),
+(31, 22, 34, 4.990000, 4.990000, 2, 2, 'direct_exam', 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, NULL, NULL, '2026-12-23 20:55:40', '2026-12-23 20:55:40'),
+(32, 23, 34, 5.000000, 5.990000, 1, 2, 'direct_exam', 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, NULL, NULL, '2026-12-23 20:55:59', '2026-12-23 20:55:59'),
+(33, 24, 34, 3.210000, 3.210000, 2, 2, 'direct_exam', 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, NULL, NULL, '2026-12-23 20:56:43', '2026-12-23 20:56:43');
 
 -- --------------------------------------------------------
 
@@ -296,6 +363,21 @@ CREATE TABLE `specimen_observation_states` (
   `state_id` bigint(20) UNSIGNED NOT NULL,
   `created_at` timestamp NOT NULL DEFAULT current_timestamp()
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+--
+-- Dumping data for table `specimen_observation_states`
+--
+
+INSERT INTO `specimen_observation_states` (`specimen_observation_id`, `character_id`, `state_id`, `created_at`) VALUES
+(17, 31, 42, '2026-12-15 02:59:12'),
+(18, 31, 41, '2026-12-15 02:59:29'),
+(19, 31, 41, '2026-12-15 02:59:39'),
+(20, 31, 40, '2026-12-15 02:59:47'),
+(21, 31, 41, '2026-12-15 03:00:00'),
+(22, 32, 44, '2026-12-15 03:01:17'),
+(23, 32, 43, '2026-12-15 03:01:29'),
+(26, 33, 45, '2026-12-15 03:02:56'),
+(27, 32, 44, '2026-12-15 03:03:55');
 
 -- --------------------------------------------------------
 
@@ -317,6 +399,16 @@ CREATE TABLE `specimen_references` (
   `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+--
+-- Dumping data for table `specimen_references`
+--
+
+INSERT INTO `specimen_references` (`id`, `reference_type`, `gbif_occurrence_key`, `publication_id`, `institution_code`, `collection_code`, `catalog_number`, `specimen_label`, `notes`, `created_at`, `updated_at`) VALUES
+(21, 'gbif', 1802551766, NULL, 'LACM', 'ENT', '307297', NULL, NULL, '2026-12-06 17:58:24', '2026-12-06 17:58:24'),
+(22, 'gbif', 3417795479, NULL, 'LACM', 'ENT', '093601', NULL, NULL, '2026-12-06 17:59:09', '2026-12-06 17:59:09'),
+(23, 'gbif', 3417827594, NULL, 'LACM', 'ENT', '239648', NULL, NULL, '2026-12-06 18:00:08', '2026-12-06 18:00:08'),
+(24, 'gbif', 3417871478, NULL, 'LACM', 'ENT', '166197', NULL, NULL, '2026-12-06 18:40:36', '2026-12-06 18:40:36');
+
 -- --------------------------------------------------------
 
 --
@@ -333,6 +425,14 @@ CREATE TABLE `workspaces` (
   `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+--
+-- Dumping data for table `workspaces`
+--
+
+INSERT INTO `workspaces` (`id`, `name`, `description`, `owner_uid`, `visibility`, `created_at`, `updated_at`) VALUES
+(13, 'Myriophora — Test Revision', NULL, 'FQuQCTnfiwYVRnhTai66vqnA9L73', 'private', '2026-12-04 21:15:29', '2026-12-04 21:15:29'),
+(14, 'Myriophora — Alternative Interpretation', NULL, 'FQuQCTnfiwYVRnhTai66vqnA9L73', 'private', '2026-12-04 21:15:56', '2026-12-04 21:15:56');
+
 -- --------------------------------------------------------
 
 --
@@ -346,6 +446,20 @@ CREATE TABLE `workspace_characters` (
   `created_at` timestamp NOT NULL DEFAULT current_timestamp()
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+--
+-- Dumping data for table `workspace_characters`
+--
+
+INSERT INTO `workspace_characters` (`workspace_id`, `character_id`, `display_order`, `created_at`) VALUES
+(13, 31, 0, '2026-12-06 17:54:09'),
+(13, 32, 0, '2026-12-06 17:54:57'),
+(13, 33, 0, '2026-12-06 17:56:28'),
+(13, 34, 0, '2026-12-06 17:56:50'),
+(13, 35, 0, '2026-12-06 17:57:26'),
+(14, 31, 0, '2026-12-06 18:16:13'),
+(14, 35, 0, '2026-12-06 18:18:02'),
+(14, 36, 0, '2026-12-06 18:16:59');
+
 -- --------------------------------------------------------
 
 --
@@ -358,6 +472,21 @@ CREATE TABLE `workspace_species` (
   `display_order` int(10) UNSIGNED NOT NULL DEFAULT 0,
   `created_at` timestamp NOT NULL DEFAULT current_timestamp()
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+--
+-- Dumping data for table `workspace_species`
+--
+
+INSERT INTO `workspace_species` (`workspace_id`, `species_id`, `display_order`, `created_at`) VALUES
+(13, 31, 0, '2026-12-04 21:17:43'),
+(13, 32, 0, '2026-12-04 21:18:10'),
+(13, 33, 0, '2026-12-04 21:18:35'),
+(13, 34, 0, '2026-12-04 21:29:40'),
+(13, 36, 0, '2026-12-06 18:39:57'),
+(14, 31, 0, '2026-12-06 18:03:08'),
+(14, 32, 0, '2026-12-06 18:03:52'),
+(14, 34, 0, '2026-12-06 18:04:02'),
+(14, 35, 0, '2026-12-06 18:15:17');
 
 -- --------------------------------------------------------
 
@@ -374,6 +503,19 @@ CREATE TABLE `workspace_specimen_identifications` (
   `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
   `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+--
+-- Dumping data for table `workspace_specimen_identifications`
+--
+
+INSERT INTO `workspace_specimen_identifications` (`workspace_id`, `specimen_reference_id`, `species_id`, `identified_by_uid`, `notes`, `created_at`, `updated_at`) VALUES
+(13, 21, 33, 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, '2026-12-06 17:58:24', '2026-12-06 17:58:35'),
+(13, 22, 31, 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, '2026-12-06 17:59:10', '2026-12-06 17:59:29'),
+(13, 23, 32, 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, '2026-12-06 18:00:08', '2026-12-06 18:00:12'),
+(13, 24, 36, 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, '2026-12-06 18:40:36', '2026-12-06 18:40:39'),
+(14, 21, 35, 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, '2026-12-06 18:15:43', '2026-12-06 18:15:43'),
+(14, 22, 31, 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, '2026-12-06 18:13:02', '2026-12-06 18:13:02'),
+(14, 23, 32, 'FQuQCTnfiwYVRnhTai66vqnA9L73', NULL, '2026-12-06 18:09:17', '2026-12-06 18:09:17');
 
 --
 -- Indexes for dumped tables
@@ -576,19 +718,19 @@ ALTER TABLE `workspace_specimen_identifications`
 -- AUTO_INCREMENT for table `characters`
 --
 ALTER TABLE `characters`
-  MODIFY `id` bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT, AUTO_INCREMENT=31;
+  MODIFY `id` bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT, AUTO_INCREMENT=37;
 
 --
 -- AUTO_INCREMENT for table `character_observations`
 --
 ALTER TABLE `character_observations`
-  MODIFY `id` bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT, AUTO_INCREMENT=36;
+  MODIFY `id` bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT;
 
 --
 -- AUTO_INCREMENT for table `character_states`
 --
 ALTER TABLE `character_states`
-  MODIFY `id` bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT, AUTO_INCREMENT=40;
+  MODIFY `id` bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT, AUTO_INCREMENT=51;
 
 --
 -- AUTO_INCREMENT for table `identification_keys`
@@ -606,7 +748,7 @@ ALTER TABLE `publications`
 -- AUTO_INCREMENT for table `species`
 --
 ALTER TABLE `species`
-  MODIFY `id` bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT, AUTO_INCREMENT=31;
+  MODIFY `id` bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT, AUTO_INCREMENT=37;
 
 --
 -- AUTO_INCREMENT for table `species_descriptions`
@@ -624,13 +766,13 @@ ALTER TABLE `specimen_observations`
 -- AUTO_INCREMENT for table `specimen_references`
 --
 ALTER TABLE `specimen_references`
-  MODIFY `id` bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT, AUTO_INCREMENT=21;
+  MODIFY `id` bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT, AUTO_INCREMENT=25;
 
 --
 -- AUTO_INCREMENT for table `workspaces`
 --
 ALTER TABLE `workspaces`
-  MODIFY `id` bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT, AUTO_INCREMENT=13;
+  MODIFY `id` bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT, AUTO_INCREMENT=15;
 
 --
 -- Constraints for dumped tables

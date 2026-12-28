@@ -27,6 +27,8 @@ products built from exact descriptions and their synthesized character observati
 | POST | `/characters/:id/states` | `name` required; `description`, `display_order` optional |
 | DELETE | `/characters/:id/states/:stateId` | None |
 | POST | `/workspaces/:id/characters` | `character_id` required; `display_order` optional |
+| GET | `/workspaces/:workspaceId/character-library` | Paginated global character definitions with workspace membership and specimen observation counts |
+| POST | `/workspaces/:workspaceId/characters/bulk` | `character_ids`: existing global character IDs to add as workspace memberships |
 | DELETE | `/workspaces/:id/characters/:characterId` | None |
 | PATCH | `/workspaces/:id/characters` | `character_ids`: all current character IDs, in desired order |
 | POST | `/descriptions` | `workspace_id`, `species_id` required; description fields below optional |
@@ -79,6 +81,8 @@ Defaults and validation:
   POST and PATCH accept `workspace_id`, `species_id`, `sex_scope`, `basis`,
   `interpretation_label`, `interpretation_type`, `attribution_text`,
   `derived_from_description_id`, `diagnosis`, `remarks`, and `prepared_by_uid`.
+  `title` is an alias for `interpretation_label`. When both are supplied their
+  values must match.
   Interpretation type accepts `published`, `new_interpretation` (default),
   `alternative`, or `synthesis`, independently of basis. Labels/attribution are
   nullable strings up to 255 characters. A supplied non-null derivation ID must
@@ -150,15 +154,15 @@ Specimen evidence endpoints:
 | POST | `/species/import` | `col_xr_taxon_key`; same species resolver/reuse transaction, without workspace membership |
 | GET | `/specimen-references/:id` | Global voucher with optional workspace identification and cached GBIF taxonomy |
 | PATCH | `/specimen-references/:id` | Supplied specimen fields only |
-| DELETE | `/specimen-references/:id` | `204`; description associations restrict deletion with `409` |
+| DELETE | `/specimen-references/:id` | `204`; description associations and observations without the caller's attribution restrict deletion with `409` |
 | POST | `/descriptions/:id/specimens` | `specimen_reference_id` required; `reported_material_examined`, `directly_examined`, `notes` optional |
 | PATCH | `/descriptions/:id/specimens/:specimenId` | Update either examination flag or `notes` |
 | DELETE | `/descriptions/:id/specimens/:specimenId` | Unlink; schema cascades reporting/evidence links, preserving independent specimen assertions |
 | POST | `/descriptions/:id/specimens/:specimenId/publications` | `publication_id` required |
 | DELETE | `/descriptions/:id/specimens/:specimenId/publications/:publicationId` | Remove reporting publication association |
 | POST | `/specimen-references/:specimenId/observations` | `character_id` and categorical `state_ids` or numeric bounds, plus attribution below |
-| PATCH | `/specimen-observations/:id` | Update values/attribution of this exact assertion; character and specimen are immutable |
-| DELETE | `/specimen-observations/:id` | Remove exact assertion; state/evidence-link rows cascade, synthesized scores remain |
+| PATCH | `/specimen-observations/:id` | Correct the exact assertion as its recorder. Character, voucher and recorder UID are immutable. Evidence-linked changes return `409`. |
+| DELETE | `/specimen-observations/:id` | Remove the exact assertion as its recorder. Evidence-linked deletion returns `409`. |
 | POST | `/descriptions/:id/publications` | `publication_id` required, `notes` optional; explicit description association |
 | DELETE | `/descriptions/:id/publications/:publicationId` | Remove association; `409` while synthesis uses it as publication evidence |
 | PUT | `/descriptions/:descriptionId/observations/:characterId/specimen-evidence` | Full replacement: `{"specimen_observation_ids":["1","2"]}` |
@@ -276,18 +280,27 @@ For example:
 Optional fields are `observation_basis` (`direct_exam`, `publication`, `other`),
 `observed_by_uid` (nullable, 128 characters), `attribution_text` (nullable, 255),
 `source_publication_id` (nullable existing publication), and `notes` (nullable TEXT).
-Default basis is `direct_exam`. On creation, omitted `observed_by_uid` defaults
-to `req.user.uid` only for direct examination. Explicit admin attribution, including
-null UID, is retained. Publication/other observations do not inherit the caller UID.
-On PATCH, omitted fields remain unchanged; explicitly changing basis to `direct_exam`
-from another basis defaults an omitted observer UID to the caller. No other PATCH
-silently changes basis or attribution.
+Default basis is `direct_exam`. The API records the verified Firebase UID for
+new direct-examination and Other assertions. Other requires a nonblank
+`attribution_text` naming the original source. A valid legacy API request can
+still create a publication assertion. If its UID is omitted or null, the record
+remains unattributed. A supplied non-null UID must match the authenticated UID
+for every basis, or the API returns `403`.
+
+PATCH and DELETE require the stored UID to match the authenticated UID. Historical
+records with a missing UID and records belonging to a different researcher return
+`403`. PATCH preserves omitted fields and clears the publication reference when
+the basis changes to direct examination. Changing the recorder UID returns `403`.
+Edits that change any value, reported precision, or provenance field, including notes, and deletions
+return `409` while the assertion is linked as species description evidence. A
+PATCH with the same field values and state set leaves the assertion intact.
 
 Categorical assertions require state IDs belonging to the character and reject
 numeric fields (including explicit null numeric fields). Numeric assertions require
-`numeric_min` and/or `numeric_max` on creation, use the same DECIMAL bounds and
-ordering rules as synthesis, and reject `state_ids`. PATCH may update metadata alone;
-numeric PATCH retains omitted bounds and validates the resulting full range.
+`numeric_min` and/or `numeric_max` on creation, use `DECIMAL(12,6)` bounds,
+and reject `state_ids`. [Decimal string input](#numeric-values-and-reported-decimal-places)
+preserves reported precision. PATCH retains omitted bounds and their precision
+and validates the resulting full range.
 Categorical PATCH replaces the complete state set when `state_ids` is supplied.
 An empty state set or null numeric bounds represent unknown. Raw observations need
 no workspace membership because they are assertions about specimens, independent
@@ -525,10 +538,13 @@ available. `GET /specimen-references/search?q=...&workspace_id=...` returns up t
 30 global registry matches, including vouchers with no identification in the
 selected workspace. Search matches institution and collection codes, catalog
 number, label, internal ID, occurrence key, and cached GBIF scientific and
-accepted names. With `workspace_id`, terms can also match that workspace's
-scientific or working species name. The optional `species_id` filter requires
-`workspace_id` and restricts results to identifications of that species in that
-workspace. `GET /specimen-references/:id` accepts the same optional workspace
+accepted names. Terms also match scientific and working names of specimens'
+identifications in every accessible workspace, including vouchers with no
+cached record or GBIF occurrence key. Each voucher appears once, even if
+several identifications match. The optional `workspace_id` supplies the
+current identification shown with each result. The optional `species_id` filter
+requires `workspace_id` and restricts results to identifications of that species
+in that workspace. `GET /specimen-references/:id` accepts the same optional workspace
 context for its identification. Registry search uses cached names when available
 and retains voucher and workspace matching during cache outages.
 
@@ -550,12 +566,13 @@ Researchers can override proposals and choose when to save.
 
 Saving calls the identification PUT, reuses the voucher, ensures species
 membership, and makes it appear in the normal workspace list. Existing identified
-results show **Already in this workspace** and offer **Open existing specimen**;
-opening does not write another voucher or identification. Cache/live hits for the
-same occurrence as a registry result are collapsed into that global result.
-GBIF finder lookup accepts optional `workspace_id` for the same inclusion-status
-annotation; this never restricts its global candidate universe. External GBIF
-names do not control normal-list inclusion.
+results show **Already in this workspace** and offer **Open existing specimen**.
+The global section combines registry results with known cache and live GBIF hits
+by verified specimen ID or exact GBIF occurrence key. Distinct occurrence keys
+stay separate. The finder supplies `existing_specimen_id` and the saved voucher
+as `existing_specimen` for exact matches, along with `workspace_identification`
+for the optional `workspace_id`. Searches and opening a result leave the
+workspace identification decision to the researcher.
 
 The external finder searches `johnhash_phorid_research.gbif_occurrence_phoridae`.
 Exact numeric occurrence keys use the snapshot's `gbifid`; ordinary text terms
@@ -632,10 +649,41 @@ continue to block removal with controlled `409` errors.
 Global character search matches name, anatomical region, and description using
 escaped, parameterized query terms, returning at most 30 records with ordered
 states, type, unit, and visibility. It includes all visibility values under the
-existing admin authorization. The UI debounces search, marks current memberships,
-and reuses a selected character through the existing membership POST. Duplicate
-membership returns `409`; the UI verifies membership before treating it as success.
+existing admin authorization. The create form uses this search for suggestions
+and can reuse a suggestion through the single-character membership POST.
+Duplicate single-character membership returns `409`; the form verifies membership
+before treating it as success.
 `GET /characters/:id` returns the same full global definition and states, or `404`.
+
+**Browse existing characters** opens the global library without a search term.
+`GET /workspaces/:workspaceId/character-library` uses the same admin authorization
+and accepts these query parameters.
+
+| Query parameter | Behavior |
+| --- | --- |
+| `q` | Optional text up to 200 characters. Matches the name, anatomical region, or description. |
+| `filter` | `all` (default) shows global characters. `available` shows characters outside the current workspace. `observed` also requires an observation on a specimen identified in the workspace. |
+| `region` | Optional exact anatomical region. |
+| `source_workspace_id` | Optional workspace whose current character memberships restrict the results. This filter reflects usage. |
+| `page`, `page_size` | One-based page and a size from 1 to 100. Defaults are 1 and 20. |
+
+The response contains `characters` ordered by name and exact ID, filter options
+in `regions` and `source_workspaces`, and `pagination: {page, page_size,
+total_characters}`. Each character includes ordered states, `in_workspace`,
+and `observed_specimen_count`. The count uses distinct specimen IDs across the
+entire current workspace, independent of Data Entry pagination, species, and
+recorder filters. Observations belong to global specimen and character IDs,
+so a shared specimen's observations contribute to the count. Invalid inputs
+return `400` and an unknown current workspace returns `404`.
+
+Selections persist across pages and filters. **Add selected characters** sends
+`{"character_ids":["12","34"]}` to
+`POST /workspaces/:workspaceId/characters/bulk`. It validates every ID before
+inserting memberships in one transaction. Repeated IDs and existing memberships
+are handled safely. The `200` response returns `workspace_id`,
+`added_character_ids`, and `existing_character_ids`. A missing definition
+returns `404` and rolls back the operation. Reuse writes only
+`workspace_characters` memberships.
 
 `POST /characters/with-states` creates a character, its states, and optionally its
 workspace membership in one transaction. It accepts the existing character fields
@@ -675,3 +723,294 @@ preferred when scientific definitions agree; copying is the preferred starting
 point when meanings, boundaries, or state systems substantially differ. No new
 character-derivation schema relationship is introduced. The admin-wide ownership
 and visibility authorization gap described above is unchanged.
+
+## Specimen scoring matrix
+
+`GET /api/taxonomy/workspaces/:workspaceId/specimen-matrix` uses the existing
+admin authorization. `/admin/taxonomy/data-entry` uses this GET for specimen
+scoring. The matrix reads only the curated taxonomy database.
+
+**Discover existing characters** opens the shared library with the `observed`
+filter. After a bulk add, Data Entry reloads the matrix with the current
+workspace and species filter. Existing observations appear under the newly
+assigned definitions through their original specimen and character IDs.
+
+| Query parameter | Behavior |
+| --- | --- |
+| `species_id` | Optional exact species ID from the selected workspace's interpretation. Omit for all species. A valid ID with no matching identifications returns an empty specimen page. |
+| `page` | One-based specimen page, default `1`. Accepted range is `1`–`4294967295`. |
+| `page_size` | Specimens per page, default `25`. Accepted range is `1`–`100`. |
+
+Invalid parameters return `400` and an unknown workspace returns `404`. The
+response has the following fields.
+
+| Field | Contents |
+| --- | --- |
+| `workspace` | Workspace `id` and `name`. |
+| `species` | All workspace species options, each with `id`, `genus`, `specific_epithet`, `working_name`, and `species_status`. Includes WIP taxa and species with zero identified specimens. |
+| `specimens` | Serialized global vouchers for this page, with `workspace_identification` containing the workspace, specimen and species IDs, nested species summary, identifying user's UID, notes, and timestamps. |
+| `characters` | All selected character definitions with workspace `display_order` and ordered `states`. Numeric units belong to the definitions. |
+| `observations` | Sparse specimen assertions for the returned specimen and character IDs. Each includes `id`, `specimen_reference_id`, `character_id`, `state_ids`, nullable numeric bounds and their decimal-place fields, basis, attribution, observer UID, source publication ID and record, notes, timestamps, and the boolean `evidence_linked`. Assertions are ordered by ID. |
+| `pagination` | `page`, `page_size`, and `total_specimens` for the selected workspace and species filter. Pages beyond the last return empty `specimens` and `observations` arrays. |
+
+BIGINT IDs are strings throughout. Rows come from
+`workspace_specimen_identifications` and are ordered by specimen ID. Columns
+come from `workspace_characters` and are ordered by membership `display_order`,
+then character name and ID. Duplicate character names are valid and each
+definition and its states remain associated with its own ID.
+
+SQL reads definitions, state links, source publications, and observations in
+batches without per-row or per-cell requests. Observations are matched by the
+exact specimen and character IDs from `specimen_observations`; categorical state
+IDs come from `specimen_observation_states`. Two workspaces that use the same
+pair can display the same evidence. Each assertion keeps its own observation ID
+and provenance, and a multi-state assertion has one `state_ids` array. An empty
+cell has no assertion in the response and is marked unscored. Assertions with
+unknown values still count toward populated cells, once per occupied cell.
+The API makes no GBIF cache or live requests for this view.
+
+Pagination applies to specimens. All selected characters and all assertions for
+the returned cells are included on each page. Payload size can therefore grow
+with the number of selected characters or independent assertions per cell.
+Pagination uses the current workspace data, and concurrent changes to
+identifications can shift which specimens appear on subsequent pages.
+
+The Data Entry editor uses `POST /api/taxonomy/specimen-references/:specimenId/observations`
+to add an independent assertion and `PATCH /api/taxonomy/specimen-observations/:id`
+to correct a specific assertion. Categorical entry requires at least one state
+from the selected character. New numeric scores use equal bounds for a single
+measurement or independently reported bounds for a range. Leave one endpoint
+blank to record a one-sided range.
+
+Session defaults initialize new editors and remain in the client. The editors
+support direct examination and Other with non-literature attribution. Publication
+is visible as a disabled choice pending integration with the global Phorid.net
+bibliography. Existing publication observations remain inspectable, and the
+existing publication API and evidence relationships remain available. The
+editor sends no publication reference for a new score.
+
+After a successful response, the client updates the exact assertion on its
+current page and recalculates totals without reloading the workspace. Filters
+and the source visibility control act on previews. The drawer exposes all
+assertions for the cell. If the request fails, the form retains its values for
+retry. A POST always creates a fresh assertion, so a retry after losing a
+successful server response can create another assertion. A confirmed correction
+targets the same observation ID.
+
+Delete observation requires confirmation because the assertion is shared by every
+workspace that uses its specimen and character. The drawer calls
+`DELETE /api/taxonomy/specimen-observations/:id` and removes that exact assertion
+from the current page after `204`. The specimen, character, workspace
+identifications, and competing assertions are preserved. The deleted assertion's
+state links are removed by the existing foreign key. An authorization or
+evidence conflict leaves the observation visible and shows the error in the drawer.
+
+### Numeric values and reported decimal places
+
+Send specimen bounds as JSON strings to report precision. For example, this
+request records a range displayed as `3.0–3.50`.
+
+```json
+{"character_id":"2","numeric_min":"3.0","numeric_max":"3.50"}
+```
+
+Decimal strings may have a sign and up to six fractional digits. The API rejects
+empty strings, scientific notation in strings, and values outside
+`-999999.999999` to `999999.999999`. It validates the text before binding a
+decimal string for storage. JSON numbers remain valid for clients without
+reported precision. A changed bound submitted as a JSON number stores null
+precision, and an unchanged bound echoed as a JSON number keeps its stored
+precision. An explicit null clears that bound and its precision. An omitted
+bound keeps both its value and precision. Submit a decimal string to correct
+precision even when the numerical value stays the same.
+
+Responses retain `numeric_min` and `numeric_max` as JSON numbers or null and add
+`numeric_min_decimal_places` and `numeric_max_decimal_places` as integers from
+`0` through `6` or null. This includes creation, correction, matrix results, and
+specimen evidence nested in description reads. The precision fields are derived
+by the server and are read-only in request bodies.
+
+The matrix, assertion drawer, and reopened editor format each endpoint using its
+own reported precision. Equal values with equal precision display as a single
+measurement. Equal values with different precision display both endpoints, for
+example `3.0–3.00`. A missing bound has no precision. Present bounds with unknown
+precision display the numeric value without padding. Saving an unchanged
+measurement or editing only attribution or notes retains the saved precision.
+
+### Deployment order
+
+1. Manually apply the [specimen precision migration](../db/migrations/2026-12-14-specimen-observation-precision.sql)
+   once to the development `johnhash_phorid_taxonomy` database. It adds two
+   nullable columns and two checks. Existing values and records stay in place,
+   with null decimal-place metadata. There is no backfill or data reset.
+2. Deploy and restart the backend after the migration succeeds. The existing
+   frontend's numeric requests still work during this step.
+3. Deploy the frontend build. Save a measurement such as `3.00` and a range such
+   as `3.0–3.50`, then reload the matrix and reopen each editor to verify the saved
+   representations.
+
+## Specimen-based species description synthesis
+
+Paths below are relative to `/api/taxonomy`. All routes require the existing
+admin claim. IDs in responses are strings. Candidate and preview requests read
+the curated taxonomy database and make no external requests.
+
+| Method and path | Result |
+| --- | --- |
+| `GET /workspaces/:workspaceId/species/:speciesId/synthesis-candidates` | Workspace and species metadata, currently identified `specimens`, workspace `characters` with states and units, and all eligible `observations` with recorder, source publication, basis, and precision. Observations identify their specimen and character by ID. |
+| `POST /workspaces/:workspaceId/species/:speciesId/synthesis-preview` | Read-only calculation for the supplied selection. Returns `status: "preview"` and `can_save`. |
+| `POST /workspaces/:workspaceId/species/:speciesId/descriptions` | Creates a new description from that selection, even when a description already uses the same sex scope. Returns `201` with `description` and `synthesis` (`status: "saved"`). |
+| `PUT /workspaces/:workspaceId/species/:speciesId/descriptions/:descriptionId/synthesis` | Explicitly regenerates that description with the supplied selection. Returns `200` with the same response shape. |
+| `GET /workspaces/:workspaceId/descriptions?species_id=...` | Lists descriptions by ID with metadata, `prepared_by_uid`, `specimens_examined_count`, and `scored_characters_count`. A scored character has at least one stored state or numeric endpoint. Omit `species_id` for the whole workspace. |
+| `GET /descriptions/:id` | Reads the saved interpretation label, material examined, values, exact supporting assertions, and reported numeric precision. Coverage and categorical frequencies come from the linked evidence. |
+| `PATCH /descriptions/:id` | The Workbench sends `interpretation_label`, `sex_scope`, and `remarks` to edit metadata independently of synthesis. |
+| `POST /descriptions/:id/duplicate` | Clones a saved description and its relationships. Accepts an empty body or an optional `interpretation_label`. Returns `201` with the new description record. |
+| `DELETE /descriptions/:id` | Deletes the description and its owned relationships. Returns `409` when an identification key references it. |
+
+### Selecting evidence and previewing
+
+Send unique `specimen_reference_ids` and `character_ids`. An optional `evidence`
+array contains overrides keyed by the specimen and character pair. Set
+`specimen_observation_id` to one exact eligible assertion ID or to `null` to
+exclude the pair. An omitted pair uses its sole eligible assertion by default.
+An omitted pair with no assertions is unscored. An omitted pair with competing
+assertions appears in `unresolved_competing_assertions` and must be resolved
+before saving. Exclusion does not remove the specimen from the material
+examined. A selected assertion with no recorded value can retain its evidence
+link while contributing no score. Empty selection arrays are allowed.
+
+The following example uses illustrative IDs. It selects one competing assertion
+for specimen `21` and excludes specimen `22` from character `34`.
+
+```json
+{
+  "specimen_reference_ids": ["21", "22"],
+  "character_ids": ["34"],
+  "evidence": [
+    {"specimen_reference_id": "21", "character_id": "34", "specimen_observation_id": "101"},
+    {"specimen_reference_id": "22", "character_id": "34", "specimen_observation_id": null}
+  ]
+}
+```
+
+Example preview excerpt for a selected assertion spanning `3.0–3.50 mm`.
+
+```json
+{
+  "status": "preview",
+  "can_save": true,
+  "selected_specimen_ids": ["21", "22"],
+  "characters": [{
+    "character": {"id": "34", "name": "Body length", "data_type": "numeric_range", "unit": "mm", "states": []},
+    "evidence": [{"specimen_observation_id": "101", "specimen_reference_id": "21"}],
+    "selected_specimen_count": 2,
+    "scored_specimen_count": 1,
+    "included_specimen_ids": ["21"],
+    "excluded_specimen_ids": ["22"],
+    "unscored_specimen_ids": [],
+    "unresolved_specimen_ids": [],
+    "numeric_min": 3,
+    "numeric_max": 3.5,
+    "numeric_min_decimal_places": 1,
+    "numeric_max_decimal_places": 2,
+    "numeric_coverage": {"scored_specimen_count": 1, "missing_minimum_count": 0, "missing_maximum_count": 0, "incomplete": false},
+    "display": "3.0–3.50 mm"
+  }],
+  "unscored_character_ids": [],
+  "unresolved_competing_assertions": [],
+  "invalid_numeric_ranges": []
+}
+```
+
+Preview also includes the workspace and species. Each unresolved entry includes
+its `specimen_reference_id`, `character_id`, and competing
+`specimen_observation_ids`. Categorical results include `state_ids`,
+`has_overlapping_states`, and `state_frequencies`. Each frequency includes
+`state_id`, `state_name`, `specimen_count`, and a `qualifier` of `usually`,
+`sometimes`, or null. Saved categorical observations expose the derived counts
+and display through `categorical_summary`. The separately returned saved
+`states` are the persisted interpretation, including any manual edits.
+
+### Calculation and saved evidence
+
+- Numeric synthesis uses the lowest known minimum and highest known maximum,
+  with the character unit. It preserves zero and each extreme's reported decimal
+  places. For equal candidates at one end, unknown precision takes precedence.
+  Otherwise the fewest reported decimal places win. Equal synthesized endpoints
+  with the same precision display as a single measurement. An endpoint remains
+  null if no selected assertion reports it. Counts of scored specimens missing
+  either endpoint distinguish incomplete ranges from ranges with complete bounds.
+  If known extremes cross, preview reports `invalid_numeric_ranges` and save
+  returns `409`. The caller can resolve the evidence selection and preview again.
+- Categorical synthesis retains all supported states, ordered by descending
+  specimen count, then state display order, then ID. A single state displays
+  on its own. Equal frequencies or no unique majority display alternatives. One
+  state with over half the scored specimens displays as “usually”, with
+  “sometimes” for the others. Multi-state assertions count once per specimen and
+  once per supported state. Overlap suppresses the frequency qualifiers. The
+  qualifiers summarize the selected evidence and carry no population estimate.
+- Save recalculates from current eligible records under transaction locks.
+  Optional save metadata includes `interpretation_label`, `sex_scope`,
+  `interpretation_type`, `attribution_text`, `diagnosis`, and `remarks`.
+  The authenticated writer becomes `prepared_by_uid`. A newly
+  synthesized description defaults to interpretation type `synthesis`.
+  Description basis is `new_observations` for specimen-based work and `mixed`
+  when selected assertions or existing description metadata include publication
+  evidence.
+- Regeneration replaces the selected material, character observations, and
+  specimen evidence. It preserves omitted description metadata and retains notes
+  and publication links on retained material and character rows. Existing links
+  removed by the new selection are deleted by the existing relationship rules.
+  The saved values and references remain stable when workspace identifications
+  or available evidence later change. Preview exclusion choices are not stored
+  as a separate decision log. Saved reads report the evidence actually linked.
+- Duplication copies saved scores, decimal places, state links, material,
+  publication associations, and exact specimen evidence into a new record.
+  It sets `derived_from_description_id` to the source and `prepared_by_uid` to
+  the authenticated caller. Linked vouchers, publications and specimen assertions
+  are shared. An omitted label copies the source label.
+  `POST /descriptions/15/duplicate` with
+  `{"interpretation_label":"Alternative interpretation"}` creates an
+  independently editable description derived from `15`. The existing
+  `title` alias remains supported for synthesis, duplication, and responses.
+  If a request supplies both fields, their values must match.
+
+The Workbench at `/admin/taxonomy/descriptions` requests candidates and
+previews only in the synthesis editor. A new draft starts with all eligible
+specimens and characters. In regeneration, the editor initializes from the
+saved material and character rows, sends exact saved assertion IDs for
+eligible links, and sends explicit exclusions for unlinked selected pairs
+on specimens in the saved material until the researcher chooses evidence.
+When the researcher adds a specimen absent from the saved material, omitted
+pairs use the API defaults, including a sole eligible assertion, an unscored
+pair, or a competition to resolve. The researcher can override any pair.
+The editor requires unavailable specimens or characters to be deselected
+before previewing or saving. If a
+saved evidence link cannot be reused, the researcher must choose a current
+assertion or exclude the pair. The read view follows the saved links after
+reidentification. The Workbench displays **Specimens contributing** as the
+number of specimens contributing a value out of the selected or saved material.
+**Proposed synthesis** distinguishes absent observations, available
+observations awaiting selection, competing observations, and excluded
+characters. **Review observations** shows the recorded value first,
+with the recorder, basis, source, notes, and observation ID underneath.
+Saved details count supporting observations and identify material without a
+linked observation. Historical reasons for omission are unavailable.
+
+Invalid selections or mismatched observation relationships return `400`.
+Unknown workspaces, species outside the workspace, and an explicit regeneration
+target outside the requested context return `404`. Unresolved competitions or
+invalid numeric evidence block saves with `409`. Existing corrections and
+deletions of evidence-linked specimen observations retain their protections.
+
+### Synthesis deployment
+
+1. Verify that the development taxonomy database already has the specimen
+   observation precision columns. If it lacks them, apply the earlier specimen
+   migration first.
+2. Manually apply the [description observation precision migration](../db/migrations/2026-12-23-description-observation-precision.sql).
+   It adds two nullable fields to `character_observations`. Existing saved
+   bounds retain unknown precision. The Workbench uses `interpretation_label`.
+3. Deploy and restart the backend. Use the candidate, preview, and saved read
+   endpoints to verify a specimen-based synthesis. Identification keys continue
+   to use the stored description-level observations.

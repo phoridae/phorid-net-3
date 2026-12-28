@@ -8,6 +8,31 @@ import useDebouncedSearch from "./useDebouncedSearch";
 
 const { Title, Paragraph, Text } = Typography;
 
+function groupSpecimenResults(registry, external) {
+  const existing = new Map(registry.map((record) => [String(record.id), record]));
+  const registeredKeys = new Set(registry.flatMap(({ gbif_occurrence_key }) =>
+    gbif_occurrence_key == null ? [] : [String(gbif_occurrence_key)]));
+  const candidates = new Map();
+  for (const record of external) {
+    const key = String(record.gbif_occurrence_key);
+    if (record.existing_specimen_id != null) {
+      const id = String(record.existing_specimen_id);
+      if (!existing.has(id) && !registeredKeys.has(key)) {
+        existing.set(id, {
+          ...(record.existing_specimen || record), id,
+          workspace_identification: record.workspace_identification,
+          external_taxonomy: record.source === "cache" ? record : null,
+        });
+      }
+      registeredKeys.add(key);
+      candidates.delete(key);
+    } else if (!registeredKeys.has(key)) {
+      candidates.set(key, record);
+    }
+  }
+  return { existing: [...existing.values()], candidates: [...candidates.values()] };
+}
+
 function AddSpecimen({ workspace, onClose, onCreated, onOpen }) {
   const [mode, setMode] = useState("find");
   const [query, setQuery] = useState("");
@@ -36,14 +61,14 @@ function AddSpecimen({ workspace, onClose, onCreated, onOpen }) {
       if (!controller.signal.aborted) setLive({ data: null, loading: false, error: failure.message });
     }
   }
-  const candidates = new Map((cache.data?.results || []).map((record) => [record.gbif_occurrence_key, record]));
-  for (const record of live.data?.results || []) candidates.set(record.gbif_occurrence_key, record);
-  // Registry rows take precedence when the same occurrence is also in GBIF.
-  const registryKeys = new Set((registry.data || []).map((record) => record.gbif_occurrence_key).filter(Boolean));
-  for (const key of registryKeys) candidates.delete(key);
+  const { existing, candidates } = groupSpecimenResults(registry.data || [], [
+    ...(cache.data?.results || []), ...(live.data?.results || []),
+  ]);
   const inWorkspace = (record) => !!workspace && String(record.workspace_identification?.workspace_id) === String(workspace.id);
   const existingAction = (record) => workspace && !inWorkspace(record) ? "Use specimen in this workspace" : "Open existing specimen";
-  const availability = (record) => <><Tag>Already in Phorid.net</Tag>{workspace && <div>{inWorkspace(record) ? "Already in this workspace" : `No identification yet in ${workspace.name}`}</div>}</>;
+  const availability = (record) => <><Tag>Already in Phorid.net</Tag>{workspace && (inWorkspace(record)
+    ? <><div>Already in this workspace</div>{record.workspace_identification.species && <div>{speciesName(record.workspace_identification.species)}</div>}</>
+    : <div>No identification yet in {workspace.name}</div>)}</>;
   const exact = (live.data || cache.data)?.query_type === "occurrence_key";
   return <Modal open title="Add specimen" width={1000} footer={null} closable={!busy} maskClosable={!busy} onCancel={() => { if (!busy) onClose(); }}>
     <Paragraph>Find a real specimen or voucher, or enter a specimen manually. Specimens are global records. Identifications belong to individual workspaces. Identifying a specimen automatically includes its species in that workspace.</Paragraph>
@@ -60,10 +85,10 @@ function AddSpecimen({ workspace, onClose, onCreated, onOpen }) {
     </> : <>
       <label htmlFor="find-specimen">Find specimen</label>
       <Input id="find-specimen" placeholder="e.g. LACM wellsorum, USNM 12345, or a GBIF occurrence key" maxLength={200} value={query} onChange={(event) => setQuery(event.target.value)} />
-      <Paragraph type="secondary">Search existing global Phorid.net vouchers and the local GBIF snapshot. Reuse existing vouchers; use current GBIF for newer or missing records.</Paragraph>
+      <Paragraph type="secondary">Search voucher details and identifications across workspaces, alongside the local GBIF snapshot. Use current GBIF for newer or missing records.</Paragraph>
       <Title level={5}>Existing global Phorid.net specimens</Title>
       {registry.error && <Alert type="error" message={registry.error} action={<Button onClick={() => setReload((value) => value + 1)}>Retry global search</Button>} />}
-      <Table rowKey="id" size="small" dataSource={registry.data || []} loading={registry.loading} pagination={{ pageSize: 5 }} scroll={{ x: 800 }} locale={{ emptyText: query.trim() ? "No global vouchers match this search." : "Enter specimen search terms." }} columns={[
+      <Table rowKey="id" size="small" dataSource={existing} loading={registry.loading} pagination={{ pageSize: 5 }} scroll={{ x: 800 }} locale={{ emptyText: query.trim() ? "No global vouchers match this search." : "Enter specimen search terms." }} columns={[
         { title: "Global voucher", render: (_, record) => <><Text strong>{specimenIdentity(record)}</Text>{record.specimen_label && <div>{record.specimen_label}</div>}{record.gbif_occurrence_key && <div>GBIF {record.gbif_occurrence_key}</div>}</> },
         { title: "GBIF accepted name — local snapshot", render: (_, record) => record.external_taxonomy?.accepted_scientific_name || record.external_taxonomy?.species || "—" },
         { title: "Availability", render: (_, record) => availability(record) },
@@ -71,14 +96,14 @@ function AddSpecimen({ workspace, onClose, onCreated, onOpen }) {
       ]} />
       <Title level={5}>GBIF specimen candidates</Title>
       {cache.error && <Alert type="error" message={cache.error} action={<Button onClick={() => setReload((value) => value + 1)}>Retry cache search</Button>} />}
-      <Button style={{ margin: "12px 0" }} type={query.trim() && !candidates.size ? "primary" : "default"} disabled={!query.trim() || live.loading} loading={live.loading} onClick={searchLive}>Search current GBIF</Button>
+      <Button style={{ margin: "12px 0" }} type={query.trim() && !candidates.length ? "primary" : "default"} disabled={!query.trim() || live.loading} loading={live.loading} onClick={searchLive}>Search current GBIF</Button>
       {live.error && <Alert type="error" message={live.error} description="Cached results remain available. You can also create a specimen manually." />}
       {exact && <Paragraph>Exact GBIF occurrence-key lookup.</Paragraph>}
-      <Table rowKey="gbif_occurrence_key" size="small" dataSource={[...candidates.values()]} loading={cache.loading || live.loading} pagination={{ pageSize: 5 }} scroll={{ x: 800 }} locale={{ emptyText: query.trim() ? "No useful specimen matches. Search current GBIF or create manually." : "Enter specimen search terms." }} columns={[
+      <Table rowKey="gbif_occurrence_key" size="small" dataSource={candidates} loading={cache.loading || live.loading} pagination={{ pageSize: 5 }} scroll={{ x: 800 }} locale={{ emptyText: query.trim() ? "No additional GBIF candidates." : "Enter specimen search terms." }} columns={[
         { title: "Specimen identity", render: (_, record) => <><Text strong>{specimenIdentity(record)}</Text><br />{record.scientific_name}<br /><Text type="secondary">{[record.locality, record.country].filter(Boolean).join(", ")}</Text><br /><Text type="secondary">GBIF {record.gbif_occurrence_key}</Text></> },
         { title: "Evidence / source", render: (_, record) => <><Tag>{record.basis_of_record}</Tag><Tag>{record.source === "cache" ? "Local GBIF cache" : "Current GBIF"}</Tag>{record.recorded_by && <div>Recorded by: {record.recorded_by}</div>}{record.event_date && <div>{record.event_date}</div>}</> },
-        { title: "Availability", render: (_, record) => record.existing_specimen_id ? availability(record) : <Tag>Available to import</Tag> },
-        { title: "Action", render: (_, record) => <Button onClick={() => record.existing_specimen_id ? onOpen(record.existing_specimen_id) : setCandidate(record)}>{record.existing_specimen_id ? existingAction(record) : "Select specimen"}</Button> },
+        { title: "Availability", render: () => <Tag>Available to import</Tag> },
+        { title: "Action", render: (_, record) => <Button onClick={() => setCandidate(record)}>Select specimen</Button> },
       ]} />
     </>}
   </Modal>;

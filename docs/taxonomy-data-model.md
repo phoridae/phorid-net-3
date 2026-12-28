@@ -57,6 +57,8 @@
   and valid. There is no canonical/preferred-description flag or uniqueness rule
   on that combination.
 - Interpretation labels/types and attribution distinguish alternative descriptions.
+  The API exposes the existing `interpretation_label` as the optional human-readable
+  `title`.
   Interpretation type is independent of basis: an alternative interpretation may
   be based entirely on publications. A derived description references an existing
   description of the same species.
@@ -89,6 +91,11 @@
   ownership. Reuse a character when its definition and states agree with the
   researcher's interpretation. Substantively different meanings, boundaries, or
   state systems should use a distinct global character and distinct states.
+- The Workbench character library browses definitions by exact ID and uses existing
+  memberships to filter by workspace. Observation discovery joins workspace
+  specimen identifications to global specimen observations and counts distinct
+  specimens per character over the full workspace. Bulk reuse inserts memberships
+  while retaining the exact definitions, observations, and saved descriptions.
 - Editing a shared character can affect observations, descriptions, and keys in
   many workspaces. The Character Manager shows usage counts and requires an
   acknowledgement before shared edits. Copying through “Create a new
@@ -132,8 +139,11 @@
   workspace selection. The normal specimen list searches within that workspace.
 - Add specimen searches and reuses the GLOBAL Phorid.net specimen registry,
   including vouchers not interpreted in the current workspace, alongside the
-  local GBIF snapshot and explicit current-GBIF fallback. Existing vouchers are
-  reused by recording a workspace identification, which ensures species
+  local GBIF snapshot and explicit current-GBIF fallback. Identifications in any
+  accessible workspace contribute searchable scientific and working names,
+  including for curated vouchers with no GBIF data. The result's identification
+  status comes from the selected workspace. Existing vouchers are reused by
+  recording a workspace identification, which ensures species
   membership without duplicating the physical voucher. The same global voucher
   can participate in multiple workspaces with different identifications. GBIF
   occurrence keys remain durable external IDs; cache row IDs are not identities.
@@ -158,7 +168,130 @@
   matching remains available and includes records with null collection codes.
   Omitting collection code on POST leaves it null; omitting it on PATCH preserves
   its existing value. Explicit null clears local identity metadata without changing identifications or evidence.
-- Character scoring belongs in the later Data Entry workflow, not Specimens.
 - Current API authorization is admin-wide. Workspace creation records the
   authenticated Firebase UID as `owner_uid` and defaults `visibility` to
   `private`. All taxonomy admins can access and edit workspaces.
+
+## Specimen scoring matrix
+
+Data Entry assembles an editable matrix from the selected workspace and global
+specimen evidence.
+
+- Each row is a global `specimen_references` voucher with a record in
+  `workspace_specimen_identifications` for this workspace. The voucher's
+  formatted identity and the workspace's scientific or working species name are
+  shown separately. The same voucher may have different species labels in two
+  workspaces. The species filter uses the workspace identification's `species_id`
+  and offers all `workspace_species` members, including work-in-progress taxa and
+  species with no identified vouchers. External GBIF names play no role.
+- Each column is a `workspace_characters` member with its global definition and
+  states or numeric unit. Columns follow workspace `display_order`, then global
+  character name and ID. Different definitions may use the same name and have
+  different states or boundaries. Each keeps its own character ID, shown in the
+  heading when names repeat, and its scores stay associated with that ID.
+- A cell displays `specimen_observations` for the exact pair of global
+  `specimen_reference_id` and `character_id`. Categorical values come from
+  `specimen_observation_states`. A global assertion can appear in any workspace
+  that includes both IDs, regardless of the specimen's species label there.
+  Description-level `character_observations` do not supply specimen scores.
+- One assertion can record several categorical states. Several independent
+  assertions in the same cell retain separate observation IDs, values, and
+  provenance, including any disagreements. Each occupied cell counts once in
+  the totals for the displayed page.
+- A dash means no specimen observation has been recorded. Absence and zero
+  require recorded values. An assertion with an empty state set or two null
+  numeric bounds records an unknown value and still occupies the cell. A single
+  recorded bound is labeled as a minimum or maximum and the other stays unknown.
+
+Each numeric specimen observation stores exact `DECIMAL(12,6)` bounds and their
+reported decimal places separately. For example, `3`, `3.0`, and `3.00` have the
+same numeric value and their own decimal-place metadata `0`, `1`, and `2`.
+`numeric_min_decimal_places` and `numeric_max_decimal_places` apply to their
+respective endpoints. A single measurement stores the same value and precision
+for both bounds. A range can store different precision at each end, even when
+its numeric bounds are equal. A missing bound always has null metadata. Null
+metadata on a present bound means the reported precision is unknown. The
+migration leaves existing data in this state without inferring a scale.
+Specimen precision travels with the individual assertion across workspaces and
+is protected as part of its scientific content.
+
+## Species description synthesis
+
+Specimen-based synthesis starts from a species in the active workspace. It uses
+global vouchers currently identified as that species, workspace character
+memberships, and exact global specimen observation IDs. Preview resolves a single
+assertion for a specimen and character by default. A researcher selects one exact
+assertion or excludes the pair when assertions compete. A specimen can remain in
+the material examined with no score for a particular character. Selecting material
+alone does not assert personal examination or a literature report.
+
+Saved `character_observations` contain the selected interpretation's numeric
+bounds and decimal places or categorical states. The numeric endpoints are the
+lowest known minimum and highest known maximum. Equal endpoint candidates have
+unknown precision if any tied candidate has unknown precision. Otherwise the
+lowest reported decimal-place count wins the tie. Each end has its own precision.
+An assertion with a missing endpoint can contribute its other endpoint. Coverage
+reports whether contributing assertions lacked bounds. Crossed known endpoints
+from one-sided evidence require a revised selection before saving.
+
+Categorical summaries count distinct scored specimens and distinct specimen
+support for each state. An assertion with several states contributes once to the
+denominator and once to each supported state. Qualifiers are derived from the
+selected evidence. Overlapping support uses a list of alternatives without
+exclusive frequency qualifiers. These counts describe the evidence for the
+interpretation, not the frequency of a state in a population.
+
+Species descriptions continue to support multiple interpretations in the same
+workspace, species, and sex scope. Creation and explicit regeneration save the
+selected material, values, and evidence links in a single transaction. Adding
+vouchers, characters, or specimen assertions does not revise a saved description.
+A later reidentification changes eligibility for regeneration. Historical reads
+still follow the saved voucher and assertion links. Reads derive evidence counts
+from those links and display the stored synthesized values.
+
+The Workbench starts a new description with the eligible material and workspace
+characters selected. Regeneration starts with the saved material and character
+rows and their exact linked assertions. Specimens newly added to the description
+use their sole eligible assertions by default, with competing assertions
+requiring a choice. New evidence for previously included material requires
+intentional selection. Preview and saved views report how many specimens
+contribute a value for each character, out of all selected or saved material.
+The Workbench labels the saved character-value count **Characters described**
+and shows supporting observation counts beside the saved values.
+The saved relationships are the record of included evidence. The schema has no
+separate exclusion history.
+
+Duplication creates an independent interpretation linked to its source by
+`derived_from_description_id`. It copies saved observations, precision, material
+examined, publication associations, and evidence links. Both descriptions refer
+to the original global scientific entities. The new description records the
+authenticated preparer.
+
+Adding a score creates a new assertion. Correcting a score updates the exact
+observation ID and requires the authenticated account that recorded it.
+Historical observations without an attributed UID remain readable. An assertion
+linked as species description evidence is protected from edits to its values,
+source, attribution, or notes, and from deletion. Record a separate assertion
+for a correction to linked evidence.
+
+The Data Entry session defaults to direct examination. A researcher can use
+Other for a non-literature source such as correspondence, a collection record,
+or an observation supplied by another researcher. Each new editor starts with
+the session basis and can override it. The authenticated recorder's UID is stored
+in `observed_by_uid`. For Other, `attribution_text` identifies the original source
+separately. The schema has one UID field and historical uses of that field can
+refer to the attributed observer. Historical records keep their stored UID and
+original provenance. Other-source entry requires a textual attribution.
+
+Publication entry is deferred until integration with the global Phorid.net
+bibliography. Existing publication assertions keep their source publication and
+other provenance and can be inspected in Data Entry. Publication-derived specimen
+assertions describe specific vouchers. General species-level literature belongs
+with species descriptions and the planned literature digitization workflow.
+
+The matrix can preview all observations, the current account's observations,
+or other identified recorders' observations. Unattributed records can be inspected
+from any cell where they exist, including when filtered out of the preview. The
+page shows possible cells, occupied cells, unscored cells, and independent assertion
+count using all observations on the page. Changing a display filter or the source
+visibility toggle affects the presentation only.

@@ -20,16 +20,8 @@ export const taxonomySections = [
     description: "Curate global reusable characters and states, and choose characters for this workspace.",
     workflows: ["Search shared character and state definitions.", "Add shared characters to workspace.", "Create a new character or state interpretation when needed."],
   },
-  {
-    key: "data-entry", label: "Data Entry",
-    description: "Score and digitize scientific observations with their evidence and attribution.",
-    workflows: ["Score individual specimens.", "Digitize structured species-description data from literature."],
-  },
-  {
-    key: "descriptions", label: "Descriptions",
-    description: "Explore globally discoverable taxonomic interpretations. Each description has an originating/editing workspace and remains discoverable across workspaces.",
-    workflows: ["Review species descriptions and alternative interpretations.", "Connect interpretations to specimen and publication evidence."],
-  },
+  { key: "data-entry", label: "Data Entry" },
+  { key: "descriptions", label: "Descriptions" },
   {
     key: "keys", label: "Keys",
     description: "Assemble identification keys from exact species descriptions, including descriptions originating in different workspaces.",

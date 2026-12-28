@@ -280,6 +280,55 @@ const canada = { id: "1", name: "Canada revision" };
 const mexico = { id: "3", name: "Mexico revision" };
 const workspaceSuggestion = (...workspaces) => ({ source: "workspace", species, alternatives: [{ species, workspaces }] });
 
+test("groups verified cache and live matches with existing global vouchers and keeps distinct occurrences", async () => {
+  const registryVoucher = {
+    ...specimen, gbif_occurrence_key: candidate.gbif_occurrence_key,
+    workspace_identification: { ...identification, species: working },
+  };
+  const externalVoucher = {
+    ...specimen, id: "27", gbif_occurrence_key: "3417818913", catalog_number: "307233",
+    specimen_label: "Curated specimen 27", workspace_identification: null,
+  };
+  api.fetchWorkspaceSpecimens.mockResolvedValue([]);
+  api.searchTaxonomySpecimens.mockResolvedValue([registryVoucher]);
+  api.lookupGbifSpecimens.mockImplementation(async (_, source) => ({
+    results: source === "cache" ? [{ ...candidate, existing_specimen_id: registryVoucher.id }] : [
+      { ...candidate, source },
+      { ...candidate, source, gbif_occurrence_key: externalVoucher.gbif_occurrence_key, catalog_number: "GBIF catalog spelling",
+        existing_specimen_id: externalVoucher.id, existing_specimen: externalVoucher, workspace_identification: null },
+      { ...candidate, source, gbif_occurrence_key: "3417818914", catalog_number: externalVoucher.catalog_number },
+    ],
+  }));
+  api.fetchTaxonomySpecimen.mockResolvedValue(externalVoucher);
+  api.fetchSpecimenIdentificationSuggestion.mockResolvedValue(workspaceSuggestion(canada));
+  await openAdd();
+  fireEvent.change(screen.getByLabelText("Find specimen"), { target: { value: "harwoodi" } });
+  const modal = within(screen.getByRole("dialog"));
+  expect(await modal.findByText("Already in this workspace")).toBeInTheDocument();
+  expect(modal.getByText("Myriophora sp. JH-04")).toBeInTheDocument();
+  expect(api.lookupGbifSpecimens).not.toHaveBeenCalledWith("harwoodi", "live_gbif", expect.anything());
+  fireEvent.click(modal.getByRole("button", { name: "Search current GBIF" }));
+
+  const localRow = (await modal.findByText("Curated specimen 27")).closest("tr");
+  const globalVouchers = within(modal.getByText("Global voucher").closest("table"));
+  const gbifCandidates = within(modal.getByText("Specimen identity").closest("table"));
+  expect(globalVouchers.getAllByText("Already in Phorid.net")).toHaveLength(2);
+  expect(within(localRow).getByText("LACM ENT 307233")).toBeInTheDocument();
+  expect(within(localRow).getByText("No identification yet in USA revision")).toBeInTheDocument();
+  expect(gbifCandidates.getByText("LACM ENT 307233")).toBeInTheDocument();
+  expect(gbifCandidates.getByText("GBIF 3417818914")).toBeInTheDocument();
+  expect(gbifCandidates.queryByText("GBIF 3417818913")).not.toBeInTheDocument();
+  expect(gbifCandidates.queryByText(`GBIF ${candidate.gbif_occurrence_key}`)).not.toBeInTheDocument();
+  expect(gbifCandidates.getAllByRole("button", { name: "Select specimen" })).toHaveLength(1);
+  expect(api.putWorkspaceSpecimenIdentification).not.toHaveBeenCalled();
+
+  fireEvent.click(within(localRow).getByRole("button", { name: "Use specimen in this workspace" }));
+  expect(await screen.findByText("Suggested from existing workspace identification")).toBeInTheDocument();
+  expect(api.fetchTaxonomySpecimen).toHaveBeenCalledWith("27", expect.objectContaining({ workspaceId: "2" }));
+  expect(api.putWorkspaceSpecimenIdentification).not.toHaveBeenCalled();
+  expect(api.importTaxonomySpecimen).not.toHaveBeenCalled();
+});
+
 test.each([[1, [canada]], [2, [canada, mexico]]])("reuse preselects a species from %s agreeing workspace(s) and allows an override", async (_, sources) => {
   let identified = false;
   const globalVoucher = { ...specimen, workspace_identification: null, external_taxonomy: { accepted_scientific_name: "Myriophora kungae" } };

@@ -49,15 +49,22 @@ async function searchSpecimens(db, q, { workspaceId, speciesId, workspaceOnly })
   const terms = q.split(/\s+/).filter(Boolean).slice(0, 8);
   const externalTerms = terms.map((term) => term.toLowerCase());
   const fields = ["CAST(sr.id AS CHAR)", "sr.institution_code", "sr.collection_code", "sr.catalog_number", "sr.specimen_label", "CAST(sr.gbif_occurrence_key AS CHAR)"];
-  const join = workspaceOnly || speciesId ? "JOIN" : "LEFT JOIN";
-  const workspaceJoin = workspaceId ? `${join} workspace_specimen_identifications wi ON wi.specimen_reference_id = sr.id AND wi.workspace_id = ?
-    ${join} species s ON s.id = wi.species_id` : "";
-  if (workspaceId) fields.push("s.genus", "s.specific_epithet", "s.working_name");
+  const speciesFields = ["s.genus", "s.specific_epithet", "s.working_name"];
+  const scopeToWorkspace = workspaceOnly || Boolean(speciesId);
+  const workspaceJoin = scopeToWorkspace ? `JOIN workspace_specimen_identifications wi ON wi.specimen_reference_id = sr.id AND wi.workspace_id = ?
+    ${workspaceOnly ? "JOIN species s ON s.id = wi.species_id" : ""}` : "";
   const termColumns = terms.map((_, index) => `term_${index}`);
-  const matchFields = fields.map((field) => `${field} LIKE ? ESCAPE '!'`).join(" OR ");
-  const termMatches = termColumns.map((column) => `(${matchFields}) AS ${column}`);
-  const params = [q, q, ...terms.flatMap((term) => fields.map(() => `%${term.replace(/[!%_]/g, "!$&")}%`))];
-  if (workspaceId) params.push(workspaceId);
+  const matchFields = (columns) => columns.map((field) => `${field} LIKE ? ESCAPE '!'`).join(" OR ");
+  // Every workspace is accessible to taxonomy admins. EXISTS keeps one row per
+  // voucher, even when several identifications match before the result limit.
+  const speciesMatch = workspaceOnly ? matchFields(speciesFields) : `EXISTS (
+    SELECT 1 FROM workspace_specimen_identifications matching_identification
+    JOIN species s ON s.id = matching_identification.species_id
+    WHERE matching_identification.specimen_reference_id = sr.id AND (${matchFields(speciesFields)})
+  )`;
+  const termMatches = termColumns.map((column) => `(${matchFields(fields)} OR ${speciesMatch}) AS ${column}`);
+  const params = [q, q, ...terms.flatMap((term) => [...fields, ...speciesFields].map(() => `%${term.replace(/[!%_]/g, "!$&")}%`))];
+  if (scopeToWorkspace) params.push(workspaceId);
   if (speciesId) params.push(speciesId);
   const candidates = `SELECT sr.*, CASE WHEN CAST(sr.id AS CHAR) = ? OR CAST(sr.gbif_occurrence_key AS CHAR) = ? THEN 1 ELSE 0 END AS exact_match
     ${termMatches.length ? `, ${termMatches.join(", ")}` : ""}
@@ -108,7 +115,7 @@ async function searchSpecimens(db, q, { workspaceId, speciesId, workspaceOnly })
 
 async function annotateCandidates(db, candidates, workspaceId = null) {
   if (!candidates.length) return [];
-  const [existing] = await db.query(`SELECT id, gbif_occurrence_key FROM specimen_references
+  const [existing] = await db.query(`SELECT * FROM specimen_references
     WHERE gbif_occurrence_key IN (${candidates.map(() => "?").join(",")})`, candidates.map((candidate) => candidate.gbif_occurrence_key));
   const identifications = await workspaceIdentifications(db, existing.map((row) => String(row.id)), workspaceId);
   const clauses = [], params = [];
@@ -129,6 +136,7 @@ async function annotateCandidates(db, candidates, workspaceId = null) {
     const match = byCol ? "col_xr_taxon_key" : byGbif ? "gbif_taxon_key" : suggestion ? "scientific_name" : null;
     const specimen = existing.find((row) => String(row.gbif_occurrence_key) === candidate.gbif_occurrence_key);
     return { ...candidate, existing_specimen_id: specimen ? String(specimen.id) : null,
+      existing_specimen: specimen ? serializeSpecimen(specimen) : null,
       workspace_identification: specimen ? identifications.find((row) => row.specimen_reference_id === String(specimen.id)) || null : null,
       species_suggestion: suggestion ? serializeSpecies(suggestion) : null, species_match: match };
   });

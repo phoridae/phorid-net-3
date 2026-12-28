@@ -1,40 +1,17 @@
 import React, { useEffect, useState } from "react";
-import { Alert, Button, Card, Empty, Input, Modal, Popconfirm, Space, Table, Tag, Typography } from "antd";
+import { Alert, Button, Card, Empty, Modal, Popconfirm, Space, Table, Tag, Typography } from "antd";
 import { useOutletContext } from "react-router-dom";
-import { addWorkspaceCharacter, fetchWorkspaceCharacters, removeWorkspaceCharacter, searchTaxonomyCharacters } from "../../utils/api/taxonomy";
+import { addWorkspaceCharacter, fetchWorkspaceCharacters, removeWorkspaceCharacter } from "../../utils/api/taxonomy";
+import CharacterBrowser, { CharacterValues } from "./CharacterBrowser";
 import CharacterEditor, { CreateCharacterForm } from "./CharacterEditor";
 
-const { Title, Paragraph, Text } = Typography;
-function CharacterValues({ character }) {
-  return character.data_type === "numeric_range"
-    ? <Text>Numeric range · {character.unit || "Unit unspecified"}</Text>
-    : <Space size={[0, 4]} wrap>{character.states.length ? character.states.map((state) => <Tag key={state.id} title={state.description || undefined}>{state.name}</Tag>) : <Text type="secondary">No states defined</Text>}</Space>;
-}
+const { Title, Paragraph } = Typography;
 
-function AddCharacter({ workspace, members, source, onClose, onAdded }) {
-  const [mode, setMode] = useState(source ? "create" : "existing");
-  const [query, setQuery] = useState("");
-  const [results, setResults] = useState([]);
-  const [loading, setLoading] = useState(false);
+function AddCharacter({ workspace, source, onClose, onAdded }) {
+  const [mode, setMode] = useState(source ? "create" : "browse");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [reload, setReload] = useState(0);
-  const memberIds = new Set(members.map((character) => character.id));
-  useEffect(() => {
-    const controller = new AbortController(); let active = true;
-    setResults([]); setError("");
-    const q = query.trim();
-    setLoading(mode === "existing" && q.length >= 2);
-    if (mode !== "existing" || q.length < 2) return () => controller.abort();
-    const timer = setTimeout(async () => {
-      try {
-        const data = await searchTaxonomyCharacters(q, { signal: controller.signal });
-        if (active) setResults(data);
-      } catch (failure) { if (active && failure.name !== "AbortError") setError(failure.message); }
-      finally { if (active) setLoading(false); }
-    }, 350);
-    return () => { active = false; clearTimeout(timer); controller.abort(); };
-  }, [query, mode, reload]);
+  const addedCharacter = (character) => onAdded(`${character.name} added to workspace.`);
   async function addExisting(character) {
     setBusy(true); setError("");
     try {
@@ -44,28 +21,20 @@ function AddCharacter({ workspace, members, source, onClose, onAdded }) {
         const current = await fetchWorkspaceCharacters(workspace.id);
         if (!current.some((item) => item.id === character.id)) throw failure;
       }
-      onAdded(character);
+      addedCharacter(character);
     } catch (failure) { setError(failure.message); }
     finally { setBusy(false); }
   }
-  return <Modal open title={source ? "Create a new interpretation" : "Add character"} footer={null} width={1000} closable={!busy} maskClosable={!busy} onCancel={() => { if (!busy) onClose(); }}>
+  return <Modal open title={source ? "Create a new interpretation" : "Add character"} footer={null}
+    width={mode === "browse" ? 1100 : 1000} closable={!busy} maskClosable={!busy} onCancel={() => { if (!busy) onClose(); }}>
     <Paragraph>Characters and states are global reusable definitions. Workspace membership only selects a working set. Reuse definitions you agree with; create a new character for a substantively different interpretation.</Paragraph>
     {!source && <Space wrap style={{ marginBottom: 24 }}>
-      <Button disabled={busy} type={mode === "existing" ? "primary" : "default"} onClick={() => setMode("existing")}>Use existing character</Button>
+      <Button disabled={busy} type={mode === "browse" ? "primary" : "default"} onClick={() => { setError(""); setMode("browse"); }}>Browse existing characters</Button>
       <Button disabled={busy} type={mode === "create" ? "primary" : "default"} onClick={() => setMode("create")}>Create new character</Button>
     </Space>}
     {mode === "create" && error && <Alert type="error" message={error} />}
-    {mode === "existing" ? <>
-      <Input aria-label="Search global characters" placeholder="Search name, anatomical region, or description (at least 2 characters)" value={query} maxLength={200} onChange={(event) => setQuery(event.target.value)} />
-      <Paragraph type="secondary">Global character library · first 30 matches. Refine your search as needed.</Paragraph>
-      {error && <Alert type="error" message={error} action={<Button onClick={() => setReload((value) => value + 1)}>Retry search</Button>} />}
-      <Table size="small" rowKey="id" dataSource={results} loading={loading} pagination={{ pageSize: 5 }} scroll={{ x: 850 }} locale={{ emptyText: query.trim().length < 2 ? "Search the global character library." : "No global characters match this search." }} columns={[
-        { title: "Definition", render: (_, character) => <><Text strong>{character.name}</Text><Paragraph>{character.description || "No description provided."}</Paragraph><Text type="secondary">{character.anatomical_region || "Region unspecified"} · {character.data_type === "categorical" ? "Categorical" : "Numeric range"} · {character.visibility}</Text></> },
-        { title: "States / unit", render: (_, character) => <CharacterValues character={character} /> },
-        { title: "Availability", render: (_, character) => <Tag>{memberIds.has(character.id) ? "Already in this workspace" : "Available global character"}</Tag> },
-        { title: "Action", render: (_, character) => <Button disabled={busy || memberIds.has(character.id)} onClick={() => addExisting(character)}>Add existing character</Button> },
-      ]} />
-    </> : <CreateCharacterForm workspace={workspace} source={source} onCreated={onAdded} onUseExisting={addExisting} onBusyChange={setBusy} />}
+    {mode === "browse" ? <CharacterBrowser workspaceId={workspace.id} onAdded={onAdded} onBusyChange={setBusy} />
+      : <CreateCharacterForm workspace={workspace} source={source} onCreated={addedCharacter} onUseExisting={addExisting} onBusyChange={setBusy} />}
   </Modal>;
 }
 
@@ -113,7 +82,7 @@ function WorkspaceCharacters({ workspace }) {
         <Popconfirm title="Remove character from workspace?" description="The global character and its states will remain available. It will not be removed from other workspaces. Observations in this workspace may prevent removal." onConfirm={() => remove(character)}><Button danger disabled={loading || removing}>Remove from workspace</Button></Popconfirm>
       </Space> },
     ]} />
-    {adding && <AddCharacter workspace={workspace} members={characters} source={source} onClose={() => setAdding(false)} onAdded={(character) => { setAdding(false); setNotice(`${character.name} added to workspace.`); refresh(); }} />}
+    {adding && <AddCharacter workspace={workspace} source={source} onClose={() => setAdding(false)} onAdded={(message) => { setAdding(false); setNotice(message); refresh(); }} />}
     {editingId && <CharacterEditor id={editingId} onClose={() => setEditingId(null)} onChanged={refresh} onCopy={(character) => { setEditingId(null); setSource(character); setAdding(true); }} />}
   </Card>;
 }

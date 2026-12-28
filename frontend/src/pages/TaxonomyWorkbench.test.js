@@ -1,16 +1,21 @@
 import React from "react";
-import { fireEvent, render as renderReact, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render as renderReact, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import TaxonomyWorkbench from "./TaxonomyWorkbench";
 import TaxonomySection, { taxonomySections } from "../components/taxonomy/TaxonomySection";
 import SpeciesManager from "../components/taxonomy/SpeciesManager";
 import CharacterManager from "../components/taxonomy/CharacterManager";
 import SpecimenManager from "../components/taxonomy/SpecimenManager";
+import TaxonomyDataEntry from "../components/taxonomy/TaxonomyDataEntry";
+import DescriptionManager from "../components/taxonomy/DescriptionManager";
 import { useAuth } from "../auth/AuthContext";
-import { createTaxonomyWorkspace, fetchTaxonomyWorkspaces, fetchWorkspaceCharacters, fetchWorkspaceSpecies, searchTaxonomySpecimens, fetchWorkspaceSpecimens, fetchTaxonomySpecimen, putWorkspaceSpecimenIdentification, searchTaxonomySpecies, updateTaxonomyWorkspace } from "../utils/api/taxonomy";
+import { createTaxonomyWorkspace, fetchTaxonomyWorkspaces, fetchWorkspaceCharacters, fetchWorkspaceDescriptions, fetchWorkspaceSpecies, searchTaxonomySpecimens, fetchWorkspaceSpecimens, fetchWorkspaceSpecimenMatrix, fetchTaxonomySpecimen, putWorkspaceSpecimenIdentification, searchTaxonomySpecies, updateTaxonomyWorkspace } from "../utils/api/taxonomy";
 
 jest.mock("../auth/AuthContext", () => ({ useAuth: jest.fn() }));
-jest.mock("../utils/api/taxonomy", () => ({ createTaxonomyWorkspace: jest.fn(), fetchTaxonomyWorkspaces: jest.fn(), fetchWorkspaceSpecies: jest.fn(), fetchWorkspaceCharacters: jest.fn(), searchTaxonomySpecimens: jest.fn(), fetchWorkspaceSpecimens: jest.fn(), fetchTaxonomySpecimen: jest.fn(), putWorkspaceSpecimenIdentification: jest.fn(), searchTaxonomySpecies: jest.fn(), updateTaxonomyWorkspace: jest.fn() }));
+jest.mock("../utils/api/taxonomy", () => ({ createTaxonomyWorkspace: jest.fn(), fetchTaxonomyWorkspaces: jest.fn(), fetchWorkspaceSpecies: jest.fn(), fetchWorkspaceCharacters: jest.fn(), fetchWorkspaceDescriptions: jest.fn(), searchTaxonomySpecimens: jest.fn(), fetchWorkspaceSpecimens: jest.fn(), fetchWorkspaceSpecimenMatrix: jest.fn(), fetchTaxonomySpecimen: jest.fn(), putWorkspaceSpecimenIdentification: jest.fn(), searchTaxonomySpecies: jest.fn(), updateTaxonomyWorkspace: jest.fn() }));
+
+const sectionComponents = { species: SpeciesManager, characters: CharacterManager, specimens: SpecimenManager, "data-entry": TaxonomyDataEntry, descriptions: DescriptionManager };
+const emptyMatrix = { species: [], specimens: [], characters: [], observations: [], pagination: { page: 1, page_size: 25, total_specimens: 0 } };
 
 const workspaces = [
   { id: "9007199254740993", name: "Canada revision", description: "Canadian research", visibility: "private", owner_uid: "another-researcher" },
@@ -35,7 +40,10 @@ function TestRouter({ children }) {
       <Routes>
         <Route path="/admin/taxonomy" element={children}>
           <Route index element={<Navigate to="species" replace />} />
-          {taxonomySections.map(({ key }) => <Route key={key} path={key} element={key === "species" ? <SpeciesManager /> : key === "characters" ? <CharacterManager /> : key === "specimens" ? <SpecimenManager /> : <TaxonomySection sectionKey={key} />} />)}
+          {taxonomySections.map(({ key }) => {
+            const Section = sectionComponents[key] || TaxonomySection;
+            return <Route key={key} path={key} element={<Section sectionKey={key} />} />;
+          })}
           <Route path="*" element={<Navigate to="/admin/taxonomy/species" replace />} />
         </Route>
       </Routes>
@@ -55,8 +63,10 @@ beforeEach(() => {
   fetchTaxonomyWorkspaces.mockResolvedValue(workspaces);
   fetchWorkspaceSpecies.mockResolvedValue([]);
   fetchWorkspaceCharacters.mockResolvedValue([]);
+  fetchWorkspaceDescriptions.mockResolvedValue([]);
   searchTaxonomySpecimens.mockResolvedValue([]);
   fetchWorkspaceSpecimens.mockResolvedValue([]);
+  fetchWorkspaceSpecimenMatrix.mockResolvedValue(emptyMatrix);
 });
 afterEach(() => jest.restoreAllMocks());
 
@@ -265,6 +275,7 @@ test.each(["species", "specimens", "characters", "data-entry", "descriptions", "
   expect(fetchWorkspaceSpecies).not.toHaveBeenCalled();
   expect(fetchWorkspaceSpecimens).not.toHaveBeenCalled();
   expect(fetchWorkspaceCharacters).not.toHaveBeenCalled();
+  expect(fetchWorkspaceSpecimenMatrix).not.toHaveBeenCalled();
 });
 
 test("section URLs and browser history stay in sync while sharing workspace state", async () => {
@@ -273,10 +284,11 @@ test("section URLs and browser history stay in sync while sharing workspace stat
   for (const [name, path] of [["Specimens", "specimens"], ["Characters", "characters"], ["Data Entry", "data-entry"], ["Descriptions", "descriptions"], ["Keys", "keys"]]) {
     fireEvent.click(screen.getByRole("tab", { name }));
     expect(await screen.findByRole("heading", { name: name === "Characters" ? "Characters in this workspace" : name === "Specimens" ? "Specimens in Canada revision" : name })).toBeInTheDocument();
+    if (path === "data-entry") await screen.findByText("0 possible cells");
     expect(screen.getByRole("tab", { name })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByLabelText("Current path")).toHaveTextContent(`/admin/taxonomy/${path}`);
     expect(screen.getByLabelText("Current workspace")).toHaveTextContent("Canada revision");
-    expect(screen.getByRole("combobox")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Workspace:" })).toBeInTheDocument();
   }
   expect(screen.getAllByRole("heading", { name: "Taxonomy Workbench" })).toHaveLength(1);
   expect(fetchTaxonomyWorkspaces).toHaveBeenCalledTimes(1);
@@ -299,14 +311,52 @@ test("a direct section link restores the workspace and permits changing it witho
   expect(fetchTaxonomyWorkspaces).toHaveBeenCalledTimes(1);
 });
 
-test("Data Entry presents both specimen scoring and literature digitization as planned workflows", async () => {
+test("Data Entry loads specimen scoring and shows literature digitization as a future workflow", async () => {
   initialPath = "/admin/taxonomy/data-entry";
   sessionStorage.setItem("taxonomy-workspace:editor", "2");
   render(<TaxonomyWorkbench />);
   expect(await screen.findByRole("heading", { name: "Data Entry" })).toBeInTheDocument();
-  expect(screen.getByText("Score individual specimens.")).toBeInTheDocument();
-  expect(screen.getByText("Digitize structured species-description data from literature.")).toBeInTheDocument();
-  expect(screen.getByText("Tools for this section will be added next.")).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "Specimen scoring" })).toBeInTheDocument();
+  expect(screen.getByText("Literature digitization planned")).toBeInTheDocument();
+  expect(await screen.findByText("No specimens have an identification in this workspace. No characters are selected in this workspace.")).toBeInTheDocument();
+  expect(fetchWorkspaceSpecimenMatrix).toHaveBeenCalledWith("2", expect.objectContaining({ page: 1, signal: expect.anything() }));
+});
+
+test("Data Entry resets the filter and ignores a late response when the workspace changes", async () => {
+  initialPath = "/admin/taxonomy/data-entry";
+  sessionStorage.setItem("taxonomy-workspace:editor", "2");
+  const firstSpecies = { id: "9", genus: "Fixturephora", specific_epithet: "alpha" };
+  const nextSpecies = { id: "10", genus: "Fixturephora", working_name: "Beta", species_status: "work_in_progress" };
+  const character = { id: "6", name: "Length", data_type: "numeric_range", states: [], unit: "mm" };
+  const matrixFor = (species, name) => ({
+    ...emptyMatrix,
+    species: [species],
+    specimens: [{ id: "17", specimen_label: name, workspace_identification: { species } }],
+    characters: [character],
+    pagination: { ...emptyMatrix.pagination, total_specimens: 1 },
+  });
+  let resolveLate;
+  fetchWorkspaceSpecimenMatrix.mockImplementation((id, { speciesId }) => {
+    if (id !== "2") return Promise.resolve(matrixFor(nextSpecies, "New workspace voucher"));
+    if (!speciesId) return Promise.resolve(matrixFor(firstSpecies, "First workspace voucher"));
+    return new Promise((resolve) => { resolveLate = resolve; });
+  });
+  render(<TaxonomyWorkbench />);
+  await screen.findByText("First workspace voucher");
+  fireEvent.mouseDown(screen.getByRole("combobox", { name: "Species" }));
+  fireEvent.click(await screen.findByText("Fixturephora alpha", { selector: ".ant-select-item-option-content" }));
+  const filteredRequest = fetchWorkspaceSpecimenMatrix.mock.calls.at(-1)[1];
+  expect(filteredRequest).toEqual(expect.objectContaining({ speciesId: "9", page: 1 }));
+  expect(screen.queryByText("First workspace voucher")).not.toBeInTheDocument();
+  await chooseWorkspace("Canada revision");
+  expect(await screen.findByText("New workspace voucher")).toBeInTheDocument();
+  expect(screen.getByText("Fixturephora sp. Beta")).toBeInTheDocument();
+  expect(screen.getByText("All species")).toBeInTheDocument();
+  expect(fetchWorkspaceSpecimenMatrix).toHaveBeenLastCalledWith("9007199254740993", expect.objectContaining({ speciesId: undefined, page: 1 }));
+  expect(filteredRequest.signal.aborted).toBe(true);
+  await act(async () => resolveLate(matrixFor(firstSpecies, "Late workspace voucher")));
+  expect(screen.queryByText("Late workspace voucher")).not.toBeInTheDocument();
+  expect(screen.getByText("New workspace voucher")).toBeInTheDocument();
 });
 
 test("normal specimen list requires workspace selection and preserves its query when workspace changes", async () => {
