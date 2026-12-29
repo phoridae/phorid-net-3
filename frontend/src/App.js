@@ -18,7 +18,7 @@ import ProtectedRoute from "./auth/ProtectedRoute";
 import Login from "./pages/Login";
 import AdminDashboard from "./pages/AdminDashboard";
 import TaxonomyWorkbench from "./pages/TaxonomyWorkbench";
-import TaxonomySection from "./components/taxonomy/TaxonomySection";
+import KeyManager from "./components/taxonomy/KeyManager";
 import SpeciesManager from "./components/taxonomy/SpeciesManager";
 import CharacterManager from "./components/taxonomy/CharacterManager";
 import SpecimenManager from "./components/taxonomy/SpecimenManager";
@@ -68,7 +68,7 @@ export default function App() {
             <Route path="characters" element={<CharacterManager />} />
             <Route path="data-entry" element={<TaxonomyDataEntry />} />
             <Route path="descriptions" element={<DescriptionManager />} />
-            <Route path="keys" element={<TaxonomySection sectionKey="keys" />} />
+            <Route path="keys" element={<KeyManager />} />
             <Route path="*" element={<Navigate to="/admin/taxonomy/species" replace />} />
           </Route>
 

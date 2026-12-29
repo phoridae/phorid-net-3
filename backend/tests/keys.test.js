@@ -19,6 +19,7 @@ function sql(statement) {
 sql(`
   CREATE TABLE identification_keys (id TEXT, name TEXT, status TEXT, source_publication_id TEXT);
   INSERT INTO identification_keys VALUES ('1','Draft','draft',NULL), ('2','Published','published','9007199254740993'), ('3','Empty','draft',NULL);
+  ALTER TABLE identification_keys ADD COLUMN author_credit TEXT;
   CREATE TABLE characters (id TEXT, name TEXT, data_type TEXT);
   INSERT INTO characters VALUES ('10','Setae','categorical'), ('11','Color','categorical'), ('12','Length','numeric_range');
   CREATE TABLE key_characters (key_id TEXT, character_id TEXT, display_order INTEGER, notes TEXT, created_at TEXT);
@@ -101,7 +102,7 @@ test("list, detail, ordered characters and states preserve IDs", async () => {
   assert.deepEqual(characters.body[2].states, []);
 });
 
-test("invalid and missing keys, empty keys, database errors, and no CRUD", async () => {
+test("invalid and missing keys, empty keys, database errors, and no generic key update", async () => {
   for (const url of ["/0", "/-1", "/1.5", "/abc", "/18446744073709551616"]) {
     assert.equal((await request("GET", url)).status, 400);
   }
@@ -111,8 +112,8 @@ test("invalid and missing keys, empty keys, database errors, and no CRUD", async
   assert.deepEqual((await request("GET", "/3/characters")).body, []);
   assert.deepEqual((await request("GET", "/3/candidates")).body, []);
   assert.deepEqual((await request("POST", "/3/filter", { filters: [] })).body, []);
-  for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
-    assert.equal((await request(method, method === "POST" ? "/" : "/1")).status, 404);
+  for (const method of ["PUT", "PATCH"]) {
+    assert.equal((await request(method, "/1")).status, 404);
   }
   failDatabase = true;
   try { assert.equal((await request("GET", "/")).status, 500); }

@@ -108,6 +108,11 @@
   descriptions remain separate candidates. Filtering continues to use only
   their synthesized character_observations, never raw specimen observations.
 - Keys may use descriptions from multiple workspaces.
+- The draft builder uses the selected workspace to start description discovery.
+  It saves at most one exact description per global species in a draft.
+  Identification character selection and order belong to `key_characters`.
+  The preview reads saved values, and a definition with zero coverage stays
+  selected for review. Key author credit is separate from the creator UID.
 - Draft keys may contain work-in-progress species.
 - Published keys may contain only published species.
 - Missing observation means unscored/unknown, NOT absent.

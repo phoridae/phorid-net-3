@@ -8,13 +8,14 @@ import CharacterManager from "../components/taxonomy/CharacterManager";
 import SpecimenManager from "../components/taxonomy/SpecimenManager";
 import TaxonomyDataEntry from "../components/taxonomy/TaxonomyDataEntry";
 import DescriptionManager from "../components/taxonomy/DescriptionManager";
+import KeyManager from "../components/taxonomy/KeyManager";
 import { useAuth } from "../auth/AuthContext";
-import { createTaxonomyWorkspace, fetchTaxonomyWorkspaces, fetchWorkspaceCharacters, fetchWorkspaceDescriptions, fetchWorkspaceSpecies, searchTaxonomySpecimens, fetchWorkspaceSpecimens, fetchWorkspaceSpecimenMatrix, fetchTaxonomySpecimen, putWorkspaceSpecimenIdentification, searchTaxonomySpecies, updateTaxonomyWorkspace } from "../utils/api/taxonomy";
+import { createTaxonomyWorkspace, fetchIdentificationKeys, fetchTaxonomyWorkspaces, fetchWorkspaceCharacters, fetchWorkspaceDescriptions, fetchWorkspaceSpecies, searchTaxonomySpecimens, fetchWorkspaceSpecimens, fetchWorkspaceSpecimenMatrix, fetchTaxonomySpecimen, putWorkspaceSpecimenIdentification, searchTaxonomySpecies, updateTaxonomyWorkspace } from "../utils/api/taxonomy";
 
 jest.mock("../auth/AuthContext", () => ({ useAuth: jest.fn() }));
-jest.mock("../utils/api/taxonomy", () => ({ createTaxonomyWorkspace: jest.fn(), fetchTaxonomyWorkspaces: jest.fn(), fetchWorkspaceSpecies: jest.fn(), fetchWorkspaceCharacters: jest.fn(), fetchWorkspaceDescriptions: jest.fn(), searchTaxonomySpecimens: jest.fn(), fetchWorkspaceSpecimens: jest.fn(), fetchWorkspaceSpecimenMatrix: jest.fn(), fetchTaxonomySpecimen: jest.fn(), putWorkspaceSpecimenIdentification: jest.fn(), searchTaxonomySpecies: jest.fn(), updateTaxonomyWorkspace: jest.fn() }));
+jest.mock("../utils/api/taxonomy", () => ({ createTaxonomyWorkspace: jest.fn(), fetchIdentificationKeys: jest.fn(), fetchTaxonomyWorkspaces: jest.fn(), fetchWorkspaceSpecies: jest.fn(), fetchWorkspaceCharacters: jest.fn(), fetchWorkspaceDescriptions: jest.fn(), searchTaxonomySpecimens: jest.fn(), fetchWorkspaceSpecimens: jest.fn(), fetchWorkspaceSpecimenMatrix: jest.fn(), fetchTaxonomySpecimen: jest.fn(), putWorkspaceSpecimenIdentification: jest.fn(), searchTaxonomySpecies: jest.fn(), updateTaxonomyWorkspace: jest.fn() }));
 
-const sectionComponents = { species: SpeciesManager, characters: CharacterManager, specimens: SpecimenManager, "data-entry": TaxonomyDataEntry, descriptions: DescriptionManager };
+const sectionComponents = { species: SpeciesManager, characters: CharacterManager, specimens: SpecimenManager, "data-entry": TaxonomyDataEntry, descriptions: DescriptionManager, keys: KeyManager };
 const emptyMatrix = { species: [], specimens: [], characters: [], observations: [], pagination: { page: 1, page_size: 25, total_specimens: 0 } };
 
 const workspaces = [
@@ -64,6 +65,7 @@ beforeEach(() => {
   fetchWorkspaceSpecies.mockResolvedValue([]);
   fetchWorkspaceCharacters.mockResolvedValue([]);
   fetchWorkspaceDescriptions.mockResolvedValue([]);
+  fetchIdentificationKeys.mockResolvedValue([]);
   searchTaxonomySpecimens.mockResolvedValue([]);
   fetchWorkspaceSpecimens.mockResolvedValue([]);
   fetchWorkspaceSpecimenMatrix.mockResolvedValue(emptyMatrix);

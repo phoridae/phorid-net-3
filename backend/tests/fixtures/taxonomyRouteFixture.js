@@ -61,14 +61,18 @@ function createTaxonomyFixture() {
 if (require.main === module) {
   const fixture = createTaxonomyFixture();
   const readRouter = require("../../routes/taxonomy");
+  const keyRouter = require("../../routes/keys");
   const ready = fixture.reset().then(() =>
     fixture.query("INSERT INTO key_descriptions (key_id, description_id) VALUES (1, 1)"));
   process.on("disconnect", fixture.close);
   process.on("message", async ({ id, method, url, body, token }) => {
     try {
       await ready;
-      let response = await fixture.request(method, url, body, token);
-      if (response.status === 404 && response.body === undefined) {
+      const keyPath = /^\/keys(?=\/|\?|$)/.test(url) ? url.slice("/keys".length) : null;
+      let response = keyPath == null
+        ? await fixture.request(method, url, body, token)
+        : await fixture.request(method, keyPath.startsWith("/") ? keyPath : `/${keyPath}`, body, token, keyRouter);
+      if (keyPath == null && response.status === 404 && response.body === undefined) {
         response = await fixture.request(method, url, body, token, readRouter);
       }
       process.send({ id, status: response.status, body: response.body, error: response.error?.message });

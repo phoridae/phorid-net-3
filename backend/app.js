@@ -1,5 +1,6 @@
 require("dotenv").config({ path: require("path").join(__dirname, ".env") });
 const express = require("express");
+const { runMediaWriteTest } = require("./services/mediaWriteTest");
 const app = express();
 
 app.use(express.json({ limit: "10mb" }));
@@ -79,3 +80,4 @@ const PORT = process.env.PORT || 8080;
 app.listen(PORT, () => {
   console.log(`🪰 Backend running on http://localhost:${PORT}`);
 });
+void runMediaWriteTest();

@@ -51,6 +51,17 @@ export function fetchCharacterLibrary(id, { query = "", filter = "all", region, 
 }
 export const searchTaxonomyCharacters = (q, options) => taxonomyRequest(`/characters/search?q=${encodeURIComponent(q)}`, options);
 export const fetchTaxonomyCharacter = (id, options) => taxonomyRequest(`/characters/${encodeURIComponent(id)}`, options);
+export const fetchIdentificationKeys = (options) => taxonomyRequest("/keys", options);
+const keyPath = (id) => `/keys/${encodeURIComponent(id)}`;
+export const fetchKeyDraft = (id, options) => taxonomyRequest(`${keyPath(id)}/draft`, options);
+export const createKeyDraft = (body) => taxonomyRequest("/keys", { method: "POST", body });
+export const updateKeyDraft = (id, body) => taxonomyRequest(`${keyPath(id)}/draft`, { method: "PUT", body });
+export const deleteKeyDraft = (id) => taxonomyRequest(keyPath(id), { method: "DELETE" });
+export const previewKeySelection = (body, options) => taxonomyRequest("/keys/preview", { ...options, method: "POST", body });
+export const fetchKeyDescriptionOptions = ({ signal, ...filters }) => taxonomyRequest(
+  `/keys/description-options?${new URLSearchParams(Object.entries(filters).filter(([, value]) => value != null && value !== ""))}`, { signal },
+);
+export const searchKeySourcePublications = (q, options) => taxonomyRequest(`/keys/source-publications?${new URLSearchParams({ q })}`, options);
 export const fetchCharacterUsage = (id, options) => taxonomyRequest(`/characters/${encodeURIComponent(id)}/usage`, options);
 export const createCharacterWithStates = (body) => taxonomyRequest("/characters/with-states", { method: "POST", body });
 export const updateTaxonomyCharacter = (id, body) => taxonomyRequest(`/characters/${encodeURIComponent(id)}`, { method: "PATCH", body });

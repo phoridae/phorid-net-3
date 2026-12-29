@@ -190,6 +190,7 @@ CREATE TABLE `identification_keys` (
   `origin` enum('new','published_adaptation','synthesis') NOT NULL DEFAULT 'new',
   `source_publication_id` bigint(20) UNSIGNED DEFAULT NULL,
   `created_by_uid` varchar(128) DEFAULT NULL,
+  `author_credit` varchar(255) DEFAULT NULL,
   `published_at` timestamp NULL DEFAULT NULL,
   `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
   `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()

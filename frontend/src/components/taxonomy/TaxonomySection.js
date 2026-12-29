@@ -22,11 +22,7 @@ export const taxonomySections = [
   },
   { key: "data-entry", label: "Data Entry" },
   { key: "descriptions", label: "Descriptions" },
-  {
-    key: "keys", label: "Keys",
-    description: "Assemble identification keys from exact species descriptions, including descriptions originating in different workspaces.",
-    workflows: ["Choose exact descriptions for a key.", "Organize identification resources around synthesized character observations."],
-  },
+  { key: "keys", label: "Keys" },
 ];
 
 export default function TaxonomySection({ sectionKey }) {

@@ -1,6 +1,7 @@
 const express = require("express");
 const pool = require("../dbTaxonomy");
 const requireAdmin = require("../middleware/requireAdmin");
+const { descriptionOptions, sourcePublications, previewSelection, placeholders } = require("../services/taxonomyKeyDrafts");
 
 const router = express.Router();
 router.use(requireAdmin);
@@ -8,11 +9,157 @@ router.use(requireAdmin);
 const id = (value) => value == null ? null : String(value);
 const validId = (value) =>
   (typeof value === "string" || Number.isSafeInteger(value)) &&
-  /^[1-9]\d*$/.test(String(value)) &&
+  /^[1-9]\d{0,19}$/.test(String(value)) &&
   BigInt(value) <= 18446744073709551615n;
 
 function serializeKey(row) {
   return { ...row, id: id(row.id), source_publication_id: id(row.source_publication_id) };
+}
+
+function fail(status, message) {
+  throw Object.assign(new Error(message), { status });
+}
+
+function handle(handler, status = 200) {
+  return async (req, res, next) => {
+    try {
+      const result = await handler(req);
+      if (status === 204) return res.status(status).end();
+      res.status(status).json(result);
+    } catch (error) {
+      if (error.status) return res.status(error.status).json({ error: error.message });
+      if (["ER_DUP_ENTRY", "ER_LOCK_DEADLOCK", "ER_LOCK_WAIT_TIMEOUT", "ER_ROW_IS_REFERENCED_2",
+        "ER_NO_REFERENCED_ROW_2", "ER_ROW_IS_REFERENCED", "ER_NO_REFERENCED_ROW"].includes(error.code)) {
+        return res.status(409).json({ error: "The draft conflicts with a related record or concurrent edit. Please retry." });
+      }
+      next(error);
+    }
+  };
+}
+
+async function transaction(work) {
+  const db = await pool.getConnection();
+  try {
+    await db.beginTransaction();
+    const result = await work(db);
+    await db.commit();
+    return result;
+  } catch (error) {
+    try { await db.rollback(); }
+    catch (rollbackError) { console.error("Identification key rollback failed:", rollbackError); }
+    throw error;
+  } finally {
+    db.release();
+  }
+}
+
+function fields(body, allowed) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) fail(400, "A JSON object is required");
+  const unknown = Object.keys(body).find((field) => !allowed.includes(field));
+  if (unknown) fail(400, `Unsupported field: ${unknown}`);
+}
+
+function text(value, field, max, required = false) {
+  if (value == null && !required) return null;
+  if (typeof value !== "string" || [...value].length > max || Buffer.byteLength(value, "utf8") > 65535 ||
+      (required && !value.trim())) fail(400, `${field} must be text of at most ${max} characters${required ? " and is required" : ""}`);
+  return value.trim() || null;
+}
+
+function selection(body) {
+  const selected = {};
+  for (const field of ["description_ids", "character_ids"]) {
+    const values = body[field];
+    if (!Array.isArray(values) || !values.every(validId)) fail(400, `${field} must be an array of IDs`);
+    const ids = values.map(id);
+    if (new Set(ids).size !== ids.length) fail(400, `${field} must contain unique IDs`);
+    selected[field] = ids;
+  }
+  return selected;
+}
+
+function validateDescriptions(rows, requested) {
+  if (rows.length !== requested.length) fail(400, "A selected description no longer exists");
+  if (new Set(rows.map(({ species_id }) => id(species_id))).size !== rows.length) {
+    fail(400, "Choose only one description for each species");
+  }
+}
+
+async function findDraft(db, keyId, lock = false) {
+  const [[key]] = await db.query(`SELECT * FROM identification_keys WHERE id = ?${lock ? " FOR UPDATE" : ""}`, [keyId]);
+  if (!key) fail(404, "Key not found");
+  if (key.status !== "draft") fail(409, "Only draft keys can be edited or deleted");
+  return key;
+}
+
+async function saveDraft(req) {
+  const body = req.body;
+  fields(body, ["name", "description", "origin", "source_publication_id", "author_credit", "description_ids", "character_ids"]);
+  const { description_ids, character_ids } = selection(body);
+  const name = text(body.name, "name", 255, true);
+  const description = text(body.description, "description", 65535);
+  const authorCredit = text(body.author_credit, "author_credit", 255);
+  const origin = body.origin ?? "new";
+  if (!["new", "published_adaptation", "synthesis"].includes(origin)) fail(400, "Invalid key origin");
+  if (body.source_publication_id != null && !validId(body.source_publication_id)) fail(400, "Invalid source publication ID");
+  const source = id(body.source_publication_id);
+  return transaction(async (db) => {
+    let keyId = req.params.id;
+    if (keyId) await findDraft(db, keyId, true);
+    const [descriptions] = description_ids.length ? await db.query(`SELECT id, species_id FROM species_descriptions
+      WHERE id IN (${placeholders(description_ids)}) ORDER BY id FOR UPDATE`, description_ids) : [[]];
+    validateDescriptions(descriptions, description_ids);
+    const [characters] = character_ids.length ? await db.query(`SELECT id FROM characters
+      WHERE id IN (${placeholders(character_ids)}) ORDER BY id FOR UPDATE`, character_ids) : [[]];
+    if (characters.length !== character_ids.length) fail(400, "A selected character no longer exists");
+    if (source) {
+      const [[publication]] = await db.query("SELECT id FROM publications WHERE id = ? FOR UPDATE", [source]);
+      if (!publication) fail(400, "Source publication not found");
+    }
+    const metadata = [name, description, origin, source, authorCredit];
+    if (keyId) {
+      await db.query(`UPDATE identification_keys SET name = ?, description = ?, origin = ?,
+        source_publication_id = ?, author_credit = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [...metadata, keyId]);
+    } else {
+      await db.query(`INSERT INTO identification_keys (name, description, origin, source_publication_id, author_credit, created_by_uid)
+        VALUES (?, ?, ?, ?, ?, ?)`, [...metadata, req.user.uid]);
+      const [[created]] = await db.query("SELECT CAST(LAST_INSERT_ID() AS CHAR) AS id");
+      keyId = created.id;
+    }
+    await saveLinks(db, keyId, description_ids, character_ids);
+    return serializeKey(await findDraft(db, keyId));
+  });
+}
+
+async function saveLinks(db, keyId, descriptionIds, characterIds) {
+  const [oldDescriptions] = await db.query("SELECT description_id FROM key_descriptions WHERE key_id = ?", [keyId]);
+  const [oldCharacters] = await db.query("SELECT character_id, display_order FROM key_characters WHERE key_id = ?", [keyId]);
+  const descriptions = new Set(oldDescriptions.map(({ description_id }) => id(description_id)));
+  const order = new Map(oldCharacters.map(({ character_id, display_order }) => [id(character_id), Number(display_order)]));
+  const nextDescriptions = new Set(descriptionIds);
+  const nextCharacters = new Set(characterIds);
+  for (const previous of descriptions) {
+    if (!nextDescriptions.has(previous)) await db.query("DELETE FROM key_descriptions WHERE key_id = ? AND description_id = ?", [keyId, previous]);
+  }
+  for (const previous of order.keys()) {
+    if (!nextCharacters.has(previous)) await db.query("DELETE FROM key_characters WHERE key_id = ? AND character_id = ?", [keyId, previous]);
+  }
+  for (const descriptionId of descriptionIds) {
+    if (!descriptions.has(descriptionId)) await db.query("INSERT INTO key_descriptions (key_id, description_id) VALUES (?, ?)", [keyId, descriptionId]);
+  }
+  for (const [index, characterId] of characterIds.entries()) {
+    if (!order.has(characterId)) {
+      await db.query("INSERT INTO key_characters (key_id, character_id, display_order) VALUES (?, ?, ?)", [keyId, characterId, index]);
+    } else if (order.get(characterId) !== index) {
+      await db.query("UPDATE key_characters SET display_order = ? WHERE key_id = ? AND character_id = ?", [index, keyId, characterId]);
+    }
+  }
+}
+
+function pageParam(value, field, fallback, max) {
+  if (value == null) return fallback;
+  if (typeof value !== "string" || !/^[1-9]\d*$/.test(value) || Number(value) > max) fail(400, `Invalid ${field}`);
+  return Number(value);
 }
 
 router.param("id", async (req, res, next, keyId) => {
@@ -89,12 +236,58 @@ async function getCandidates(key, conditions = [], params = []) {
 
 router.get("/", async (req, res, next) => {
   try {
-    const [rows] = await pool.query("SELECT * FROM identification_keys ORDER BY name, id");
-    res.json(rows.map(serializeKey));
+    const [rows] = await pool.query(`SELECT k.*,
+      (SELECT COUNT(DISTINCT sd.species_id) FROM key_descriptions kd JOIN species_descriptions sd ON sd.id = kd.description_id
+        WHERE kd.key_id = k.id) AS species_count,
+      (SELECT COUNT(*) FROM key_characters kc WHERE kc.key_id = k.id) AS character_count
+      FROM identification_keys k ORDER BY k.name, k.id`);
+    res.json(rows.map((row) => ({ ...serializeKey(row), species_count: Number(row.species_count), character_count: Number(row.character_count) })));
   } catch (error) {
     next(error);
   }
 });
+
+router.get("/description-options", handle(async ({ query }) => {
+  const { workspace_id, sex_scope } = query;
+  if (workspace_id != null && !validId(workspace_id)) fail(400, "Invalid workspace ID");
+  if (sex_scope != null && !["general", "female", "male"].includes(sex_scope)) fail(400, "Invalid sex scope");
+  return descriptionOptions(pool, {
+    workspaceId: workspace_id, sexScope: sex_scope, name: text(query.q, "q", 200) ?? "",
+    label: text(query.interpretation_label, "interpretation_label", 255),
+    page: pageParam(query.page, "page", 1, 4294967295), pageSize: pageParam(query.page_size, "page_size", 20, 100),
+  });
+}));
+router.get("/source-publications", handle(({ query }) => sourcePublications(pool, text(query.q, "q", 200) ?? "")));
+router.post("/preview", handle(({ body }) => {
+  fields(body, ["description_ids", "character_ids"]);
+  const { description_ids, character_ids } = selection(body);
+  return transaction(async (db) => {
+    const result = await previewSelection(db, description_ids, character_ids);
+    validateDescriptions(result.descriptions, description_ids);
+    const available = new Set(result.characters.map(({ id }) => id));
+    if (character_ids.some((id) => !available.has(id))) fail(400, "A selected character no longer exists");
+    return result;
+  });
+}));
+router.post("/", handle(saveDraft, 201));
+router.get("/:id/draft", handle(({ params }) => transaction(async (db) => {
+  const key = serializeKey(await findDraft(db, params.id));
+  const [descriptions] = await db.query("SELECT description_id FROM key_descriptions WHERE key_id = ? ORDER BY description_id", [key.id]);
+  const [characters] = await db.query("SELECT character_id FROM key_characters WHERE key_id = ? ORDER BY display_order, character_id", [key.id]);
+  const description_ids = descriptions.map(({ description_id }) => id(description_id));
+  const character_ids = characters.map(({ character_id }) => id(character_id));
+  const [[publication]] = key.source_publication_id
+    ? await db.query("SELECT id, short_label, citation FROM publications WHERE id = ?", [key.source_publication_id]) : [[]];
+  return {
+    key, description_ids, character_ids, source_publication: publication ? { ...publication, id: id(publication.id) } : null,
+    ...await previewSelection(db, description_ids, character_ids),
+  };
+})));
+router.put("/:id/draft", handle(saveDraft));
+router.delete("/:id", handle(({ params }) => transaction(async (db) => {
+  await findDraft(db, params.id, true);
+  await db.query("DELETE FROM identification_keys WHERE id = ?", [params.id]);
+}), 204));
 
 router.get("/:id", (req, res) => res.json(req.identificationKey));
 
