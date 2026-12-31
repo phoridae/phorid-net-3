@@ -80,10 +80,17 @@ conflicts with an existing record.
 | `date_created` | Nullable date in `YYYY-MM-DD` form. |
 | `metadata_json` | Nullable JSON object on writes. Responses decode the stored JSON. |
 | `derived_from_asset_id` | Nullable asset ID. The parent must exist. Self-derivation and indirect cycles return `400`. |
+| `derived_asset_count` | Read-only count of assets that directly reference this asset as their parent. Included in full asset responses. |
+| `derived_from_asset`, `derived_assets` | Read-only summaries of the immediate parent and direct children. The parent is `null` when absent. Children are ordered by asset ID. |
 | `files`, `specimens`, `characters`, `character_states`, `descriptions`, `taxa` | Arrays, including when empty. Only POST accepts inline `files` and `associations`. |
 
 File records are ordered by file ID. Association arrays are ordered by
 `display_order` and then by their association IDs.
+
+Each lineage summary contains the string `id`, `title`, `media_type`,
+`file_count`, and the same `preview_files` entries as browse. Lineage is read
+one level at a time. An asset's metadata, rights, and scientific associations
+come from its own full detail response.
 
 ## Search and pagination
 
@@ -96,6 +103,7 @@ appear in browse and may match through their own metadata.
 | `q` | Case-insensitive literal substring, up to 255 characters. Matches asset title, description, creator, rights holder, credit line, subject part, orientation, source reference, and imaging method. It also matches file and original filenames, storage keys, external file IDs, curated taxon names and IDs, specimen identity and occurrence IDs, workspace specimen identifications, character and state names, and description species and labels. |
 | `page`, `limit` | Positive integers. Defaults are page 1 and 25 per page. `limit` accepts 1–100. |
 | `sort` | `updated_desc` (default), `created_desc`, `title_asc`, or `title_desc`. A numeric ID tie-breaker gives a stable order. |
+| `asset_id` | Exact asset ID. Combines with `q` and other filters to check whether a known asset matches the current results. |
 | `media_type`, `media_subtype`, `subject_part`, `subject_orientation`, `public_use_status` | Exact asset metadata filters. |
 | `association_type` | `specimen`, `character`, `character_state`, `description`, or `taxon`. |
 | `availability_status` | At least one file has the specified stored status. |
@@ -306,10 +314,15 @@ returns `409` until those relationships are removed. Taxonomy deletions also
 return `409` when media links protect the entity or records the database would
 otherwise cascade through.
 
-## Phase 2B.1 Media Manager
+A file reference protects the asset at every availability status. An asset's
+own parent reference is safe to remove with the asset. `derived_asset_count`
+describes incoming references, alongside the files and scientific association
+arrays. The database checks dependencies again when it executes a DELETE.
+
+## Media Manager
 
 Open **Media Manager** from the Admin Dashboard or go to `/admin/media`.
-The read-only manager opens on the global gallery. Gallery and table share
+The manager opens on the global gallery. Gallery and table share
 server-side search, filters, sorting, and pagination. Association type, subject
 part, and availability are visible in the main filter row. **More filters**
 contains media type, subtype, orientation, and public-use permission. Text filters
@@ -329,6 +342,28 @@ a browser-compatible original. The viewer prefers web resolution and lets the
 reader select a specific representation or enlarge an image. The interface
 uses only API-resolved URLs. Images preserve their aspect ratio. A failed image
 load can fall back to another representation.
+
+### Register, edit, and delete metadata
+
+- **Register asset** requires a title. Optional metadata uses the supplied values,
+  and the API sets the UUID, recorder UID, timestamps, and pending public-use
+  permission. The editor can search for an existing parent asset. Additional JSON
+  metadata is optional and accepts a JSON object. The registration view opens the
+  new detail drawer and checks the current search and filters against that ID.
+- **Edit metadata** opens the same editor from the viewer. PATCH submits changed
+  fields only and sends `null` for deliberately cleared nullable fields. A failed
+  save keeps the form values. Public-use permission and registration attribution
+  are read-only.
+- **Delete asset** appears near Administration. Known dependencies disable the
+  action and display counts. An eligible deletion requires confirmation. If a
+  concurrent change triggers `409`, the drawer reloads detail and shows the current
+  dependencies. A successful deletion refreshes browse and moves to the preceding
+  results page when needed. File and association management are separate workflows.
+- **Derived from** and **Derived assets** in Attribution and provenance show
+  immediate relationships. Select a title there or in the deletion warning to
+  inspect the related asset in the same drawer. **Back to previous asset**
+  reloads that asset's details. Deleting a related asset in the drawer returns
+  to the preceding asset and refreshes its dependency list.
 
 ### Storage, availability, permission, and publication
 
@@ -361,3 +396,10 @@ approval.
 4. Where present, inspect an asset without a file, a Dropbox-only asset, or a
    stored missing reference. Check the different preview messages. An empty
    library and a search with zero matches have separate messages.
+5. In a disposable environment, register an asset with only a title while a
+   filter is active. Check the opened detail and preserved filters. Edit the new
+   asset, clear an optional field, and check the updated detail. Cancel a later
+   edit with unsaved changes and verify the discard prompt.
+6. In the same environment, inspect an asset with a file, association, or derived
+   child and check the dependency counts. Open the temporary unused asset, cancel
+   its deletion once, then confirm. Check the refreshed results and page number.

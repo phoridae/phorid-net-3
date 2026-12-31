@@ -1,6 +1,6 @@
 import { auth } from "../../firebase";
 import { apiUrl } from "./config";
-import { fetchMediaAsset, fetchMediaAssets } from "./media";
+import { createMediaAsset, deleteMediaAsset, fetchMediaAsset, fetchMediaAssets, updateMediaAsset } from "./media";
 
 jest.mock("../../firebase", () => ({ auth: { currentUser: null } }));
 
@@ -64,4 +64,29 @@ test("handles missing credentials, network failures, and cancellation", async ()
   const aborted = new DOMException("Aborted", "AbortError");
   fetch.mockRejectedValueOnce(aborted);
   await expect(fetchMediaAssets()).rejects.toBe(aborted);
+});
+
+test("authenticates metadata registration, partial PATCH and DELETE with the exact string asset ID", async () => {
+  const asset = { id: assetId, title: "Wing", files: [] };
+  const response = { ok: true, json: async () => asset };
+  const { signal } = new AbortController();
+  fetch.mockResolvedValueOnce(response).mockResolvedValueOnce(response).mockResolvedValueOnce({ status: 204, ok: true });
+  await expect(createMediaAsset({ title: asset.title }, { signal })).resolves.toEqual(asset);
+  await expect(updateMediaAsset(assetId, { creator: null }, { signal })).resolves.toEqual(asset);
+  await expect(deleteMediaAsset(assetId, { signal })).resolves.toBeNull();
+  const headers = { Authorization: "Bearer firebase-token", "Content-Type": "application/json" };
+  expect(fetch).toHaveBeenNthCalledWith(1, apiUrl("/api/media/assets"), {
+    method: "POST", headers, signal, body: '{"title":"Wing"}',
+  });
+  expect(fetch).toHaveBeenNthCalledWith(2, apiUrl(`/api/media/assets/${assetId}`), {
+    method: "PATCH", headers, signal, body: '{"creator":null}',
+  });
+  expect(fetch).toHaveBeenNthCalledWith(3, apiUrl(`/api/media/assets/${assetId}`), {
+    method: "DELETE", headers: { Authorization: "Bearer firebase-token" }, signal,
+  });
+});
+
+test("preserves the server's deletion conflict status and message", async () => {
+  fetch.mockResolvedValue({ status: 409, ok: false, json: async () => ({ error: "Asset still referenced" }) });
+  await expect(deleteMediaAsset(assetId)).rejects.toMatchObject({ status: 409, message: "Asset still referenced" });
 });

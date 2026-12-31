@@ -33,16 +33,22 @@ const serialize = (row) => Object.fromEntries(Object.entries(row).map(([key, val
   key, value != null && (key === "id" || key.endsWith("_id") || ["size_bytes", "gbif_taxon_key", "gbif_occurrence_key"].includes(key))
     ? String(value) : value,
 ]));
-const assetColumns = "a.*, CAST(a.date_created AS CHAR) AS created_date_text";
-function serializeAsset({ created_date_text, metadata_json, ...asset }) {
+const assetColumns = `a.*, CAST(a.date_created AS CHAR) AS created_date_text,
+  (SELECT COUNT(*) FROM media_assets child WHERE child.derived_from_asset_id = a.id) AS derived_asset_count`;
+function serializeAsset({ created_date_text, metadata_json, derived_asset_count, ...asset }) {
   return {
     ...serialize(asset),
     date_created: created_date_text,
+    derived_asset_count: Number(derived_asset_count),
     metadata_json: typeof metadata_json === "string" ? JSON.parse(metadata_json) : metadata_json,
   };
 }
 function serializeFile(file) {
   return { ...serialize(file), preview_url: resolveMediaUrl(file.repository_key, file.storage_key) };
+}
+function addPreviewFile(asset, { storage_key, ...file }) {
+  asset.preview_files.push({ ...serialize(file), preview_url: resolveMediaUrl(file.repository_key, storage_key) });
+  asset.file_count++;
 }
 function withSpeciesName({ genus, specific_epithet, working_name, ...row }) {
   return { ...serialize(row), species_name: speciesName({ genus, specific_epithet, working_name }) };
@@ -84,13 +90,32 @@ async function associations(db, assetId, type, associationId) {
   }));
 }
 
+async function assetLineage(db, asset) {
+  const parentId = asset.derived_from_asset_id;
+  const related = new Map();
+  if (parentId || asset.derived_asset_count) {
+    const matches = await rows(db, `SELECT a.id AS media_asset_id, a.title, a.media_type,
+        f.id, f.repository_key, f.storage_key, f.file_role, f.mime_type, f.availability_status
+      FROM media_assets a LEFT JOIN media_files f ON f.media_asset_id = a.id
+      WHERE a.id = ? OR a.derived_from_asset_id = ? ORDER BY a.id, f.id`, [parentId, asset.id]);
+    for (const { media_asset_id, title, media_type, ...file } of matches) {
+      const id = String(media_asset_id);
+      if (!related.has(id)) related.set(id, { id, title, media_type, file_count: 0, preview_files: [] });
+      if (file.id != null) addPreviewFile(related.get(id), file);
+    }
+  }
+  const derived_from_asset = related.get(parentId) || null;
+  related.delete(parentId);
+  return { derived_from_asset, derived_assets: [...related.values()] };
+}
+
 async function assetDetail(db, assetId) {
   const [asset] = await rows(db, `SELECT ${assetColumns} FROM media_assets a WHERE a.id = ?`, [assetId]);
   if (!asset) fail(404, "Media asset not found");
   const files = await rows(db, "SELECT * FROM media_files WHERE media_asset_id = ? ORDER BY id", [assetId]);
   const detail = { ...serializeAsset(asset), files: files.map(serializeFile) };
   for (const [type, { response }] of Object.entries(associationTypes)) detail[response] = await associations(db, assetId, type);
-  return detail;
+  return { ...detail, ...await assetLineage(db, detail) };
 }
 
 const speciesTerms = [
@@ -142,11 +167,15 @@ const sorts = {
 function filters(query) {
   const params = [], conditions = [];
   const { q, page = "1", limit = "25", sort = "updated_desc", association_type, availability_status,
-    gbif_occurrence_key, species_id, gbif_taxon_key, col_xr_key, ...exact } = query;
+    asset_id, gbif_occurrence_key, species_id, gbif_taxon_key, col_xr_key, ...exact } = query;
   const pageNumber = Number(integer(page, "page", 90071992547409n, 1n));
   const pageSize = Number(integer(limit, "limit", 100n, 1n));
   const order = sorts[choice(Object.keys(sorts))(sort, "sort")];
   const exists = (from, condition = "") => `EXISTS (SELECT 1 FROM ${from} WHERE m.media_asset_id = a.id${condition ? ` AND ${condition}` : ""})`;
+  if (asset_id !== undefined) {
+    conditions.push("a.id = ?");
+    params.push(id(asset_id, "asset_id"));
+  }
   for (const [key, value] of Object.entries(exact)) {
     const associated = Object.values(associationTypes).find((definition) => definition.entity && definition.key === key);
     if (associated) {
@@ -271,11 +300,7 @@ async function listAssets(db, query) {
     const ids = [...assets.keys()];
     const files = await rows(db, `SELECT media_asset_id, id, repository_key, storage_key, file_role, mime_type, availability_status
       FROM media_files WHERE media_asset_id IN (${placeholders(ids)}) ORDER BY media_asset_id, id`, ids);
-    for (const { media_asset_id, storage_key, ...file } of files) {
-      const asset = assets.get(String(media_asset_id));
-      asset.preview_files.push({ ...serialize(file), preview_url: resolveMediaUrl(file.repository_key, storage_key) });
-      asset.file_count++;
-    }
+    for (const { media_asset_id, ...file } of files) addPreviewFile(assets.get(String(media_asset_id)), file);
     await addAssociationSummaries(db, assets, ids);
   }
   if (pattern && assets.size) await addMatchReasons(db, assets, pattern);

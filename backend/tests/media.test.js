@@ -41,6 +41,9 @@ test("minimal asset has a permanent server UUID, authenticated attribution and e
   assert.equal(asset.created_by_uid, "taxonomist-b");
   assert.equal(asset.media_type, "StillImage");
   assert.equal(asset.public_use_status, "pending");
+  assert.equal(asset.derived_asset_count, 0);
+  assert.equal(asset.derived_from_asset, null);
+  assert.deepEqual(asset.derived_assets, []);
   for (const key of ["files", "specimens", "characters", "character_states", "descriptions", "taxa"]) assert.deepEqual(asset[key], []);
   assert.deepEqual((await media("GET", `/${asset.id}`)).body, asset);
   const browse = await search({}, [asset.id]);
@@ -87,12 +90,116 @@ test("derivation requires an existing parent, rejects self and indirect cycles, 
   const parent = await create();
   const child = await create({ title: "Child", derived_from_asset_id: parent.id });
   const grandchild = await create({ title: "Grandchild", derived_from_asset_id: child.id });
+  assert.equal((await media("GET", `/${parent.id}`)).body.derived_asset_count, 1);
+  assert.equal((await media("GET", `/${child.id}`)).body.derived_asset_count, 1);
   for (const next of [parent.id, child.id, grandchild.id]) {
     assert.equal((await media("PATCH", `/${parent.id}`, { derived_from_asset_id: next })).status, 400);
   }
   assert.equal((await media("DELETE", `/${parent.id}`)).status, 409);
+  assert.equal((await media("DELETE", `/${child.id}`)).status, 409);
+  assert.equal((await media("DELETE", `/${grandchild.id}`)).status, 204);
+  assert.equal((await media("GET", `/${child.id}`)).body.derived_asset_count, 0);
   assert.equal((await media("PATCH", `/${child.id}`, { derived_from_asset_id: null })).body.derived_from_asset_id, null);
   assert.equal((await media("DELETE", `/${parent.id}`)).status, 204);
+});
+
+test("metadata PATCH retains all relationships, original attribution and protected fields", async () => {
+  await seedVoucher();
+  const parent = await create({ title: "Parent" });
+  const asset = await create({ title: "Metadata", creator: "Original credit", derived_from_asset_id: parent.id,
+    files: [{ repository_key: "hosting_public", storage_key: "specimen.jpg" }], associations: [
+      { type: "specimen", specimen_reference_id: 1 }, { type: "character", character_id: 1 },
+      { type: "character_state", character_state_id: 3 }, { type: "description", description_id: 1 },
+      { type: "taxon", scientific_name: "Phoridae", taxon_rank: "family" },
+    ] });
+  await fixture.query("UPDATE media_assets SET public_use_status = 'restricted' WHERE id = ?", [asset.id]);
+  const response = await media("PATCH", `/${asset.id}`, { title: "Revised", creator: null }, "other-admin");
+  assert.equal(response.status, 200);
+  for (const key of ["id", "uuid", "created_at", "created_by_uid", "derived_from_asset_id", "files",
+    "specimens", "characters", "character_states", "descriptions", "taxa"]) assert.deepEqual(response.body[key], asset[key], key);
+  assert.equal(response.body.creator, null);
+  assert.equal(response.body.public_use_status, "restricted");
+  for (const [field, value] of Object.entries({ id: parent.id, created_at: asset.created_at, updated_at: asset.updated_at,
+    created_by_uid: "another", uuid: parent.uuid, public_use_status: "approved", derived_asset_count: 0 })) {
+    assert.equal((await media("PATCH", `/${asset.id}`, { [field]: value })).status, 400, field);
+  }
+  assert.equal((await media("PATCH", `/${asset.id}`, { title: "Unauthorized" }, "non-admin")).status, 403);
+  assert.equal((await media("DELETE", `/${asset.id}`, undefined, "non-admin")).status, 403);
+  assert.equal((await fixture.query("SELECT id FROM media_assets")).length, 2);
+});
+
+test("detail batches lightweight summaries for only the parent and direct children", async (t) => {
+  await fixture.query("INSERT INTO media_assets (id, uuid, title) VALUES (?, ?, ?)", [
+    "9007199254740993", "7a7f93f4-7a39-4c2e-9d19-81927db92c2a", "Parent exposure",
+  ]);
+  const parentId = "9007199254740993";
+  const middle = await create({ title: "Focus stack", derived_from_asset_id: parentId });
+  const crop = await create({ title: "Wing crop", derived_from_asset_id: middle.id, files: [
+    { repository_key: "external_url", storage_key: "https://example.test/wing.jpg", file_role: "thumbnail", mime_type: "image/jpeg" },
+  ] });
+  const secondary = await create({ title: "Second crop", derived_from_asset_id: middle.id });
+  const distant = await create({ title: "Third generation", derived_from_asset_id: crop.id });
+  const query = t.mock.method(fixture.db, "query");
+
+  const response = await media("GET", `/${middle.id}`);
+  assert.equal(response.status, 200);
+  assert.equal(response.body.derived_from_asset_id, parentId);
+  assert.deepEqual(response.body.derived_from_asset, {
+    id: parentId, title: "Parent exposure", media_type: "StillImage", file_count: 0, preview_files: [],
+  });
+  assert.equal(response.body.derived_asset_count, 2);
+  assert.deepEqual(response.body.derived_assets, [
+    { id: crop.id, title: "Wing crop", media_type: "StillImage", file_count: 1, preview_files: [
+      { id: crop.files[0].id, repository_key: "external_url", file_role: "thumbnail", mime_type: "image/jpeg",
+        availability_status: "unverified", preview_url: "https://example.test/wing.jpg" },
+    ] },
+    { id: secondary.id, title: "Second crop", media_type: "StillImage", file_count: 0, preview_files: [] },
+  ]);
+  const lineageReads = query.mock.calls.filter(({ arguments: [sql] }) => sql.includes("LEFT JOIN media_files f"));
+  assert.equal(lineageReads.length, 1);
+  assert.deepEqual(lineageReads[0].arguments[1], [parentId, middle.id]);
+  assert.equal((await media("GET", `/${distant.id}`)).body.derived_from_asset.id, crop.id);
+
+  const patch = await media("PATCH", `/${crop.id}`, { title: "Revised wing crop" });
+  assert.equal(patch.body.derived_from_asset.title, "Focus stack");
+  assert.equal((await media("DELETE", `/${secondary.id}`)).status, 204);
+  const refreshed = (await media("GET", `/${middle.id}`)).body;
+  assert.equal(refreshed.derived_asset_count, 1);
+  assert.deepEqual(refreshed.derived_assets.map(({ title }) => title), ["Revised wing crop"]);
+  assert.equal((await media("DELETE", `/${middle.id}`)).status, 409);
+});
+
+test("each direct association independently blocks deletion, as does a registered missing file", async () => {
+  await seedVoucher();
+  for (const association of [
+    { type: "specimen", specimen_reference_id: 1 }, { type: "character", character_id: 1 },
+    { type: "character_state", character_state_id: 3 }, { type: "description", description_id: 1 },
+    { type: "taxon", scientific_name: "Phoridae", taxon_rank: "family" },
+  ]) {
+    const asset = await create({ title: association.type, associations: [association] });
+    assert.equal((await media("DELETE", `/${asset.id}`)).status, 409, association.type);
+    assert.deepEqual((await media("GET", `/${asset.id}`)).body, asset);
+  }
+  const missing = await create({ title: "Missing specimen file", files: [{ repository_key: "hosting_public", storage_key: "missing.jpg" }] });
+  await fixture.query("UPDATE media_files SET availability_status = 'missing' WHERE id = ?", [missing.files[0].id]);
+  assert.equal((await media("DELETE", `/${missing.id}`)).status, 409);
+  assert.equal((await media("GET", `/${missing.id}`)).body.files[0].availability_status, "missing");
+  const parent = await create({ title: "Ancestor" });
+  const leaf = await create({ title: "Derived leaf", derived_from_asset_id: parent.id });
+  assert.equal((await media("GET", `/${parent.id}`)).body.derived_asset_count, 1);
+  assert.equal((await media("DELETE", `/${leaf.id}`)).status, 204);
+  assert.equal((await media("GET", `/${leaf.id}`)).status, 404);
+  assert.deepEqual((await media("GET", `/${parent.id}`)).body, parent);
+});
+
+test("exact asset browse filtering composes with search and other filters", async () => {
+  const asset = await create({ title: "Dorsal specimen", subject_part: "Wing" });
+  await create({ title: "Dorsal specimen", subject_part: "Wing" });
+  const matched = await search({ asset_id: asset.id, q: "dorsal", subject_part: "Wing", limit: 1 }, [asset.id]);
+  assert.equal(matched.pagination.total, 1);
+  await search({ asset_id: asset.id, q: "ventral" }, []);
+  await search({ asset_id: asset.id, association_type: "specimen" }, []);
+  assert.equal((await media("GET", "?asset_id=0")).status, 400);
 });
 
 test("files support multiple representations, large sizes, legacy filenames and authenticated attribution", async () => {

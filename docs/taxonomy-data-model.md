@@ -325,7 +325,9 @@ from specimen assertions, description synthesis inputs, and key selection.
 
 Media foreign keys restrict deletion of referenced assets and scientific
 entities, including entities reached through a taxonomy cascade. The API
-returns a conflict while such links exist. A file record can be removed
-independently of its physical representation. File locations, known
-availability, and public-use permission are separate from scientific metadata
-and attribution. [Media API contract](media-api.md)
+returns a conflict while such links exist. Incoming derivation references
+protect the parent. An otherwise unused child can be deleted independently.
+A registered file protects its asset even when its availability is missing or
+unreachable. A file record can be removed independently of its physical
+representation. File locations, known availability, and public-use permission
+are separate from scientific metadata and attribution. [Media API contract](media-api.md)

@@ -1,7 +1,10 @@
-import React, { useEffect, useState } from "react";
-import { Alert, Collapse, Drawer, Select, Spin, Tag, Typography } from "antd";
+import React, { useEffect, useRef, useState } from "react";
+import { Alert, Button, Collapse, Drawer, Select, Spin, Tag, Typography } from "antd";
 import { fetchMediaAsset } from "../../utils/api/media";
 import { ScientificName } from "./MediaAssociationBadges";
+import MediaAssetDeletion from "./MediaAssetDeletion";
+import MediaAssetEditor from "./MediaAssetEditor";
+import MediaAssetLineage from "./MediaAssetLineage";
 import MediaLoadError from "./MediaLoadError";
 import MediaPreview from "./MediaPreview";
 import { AvailabilityTag, PublicUseTag } from "./MediaResults";
@@ -168,7 +171,7 @@ function FileReferences({ files }) {
   );
 }
 
-function AssetDetail({ asset }) {
+function AssetDetail({ asset, deletion, onInspect }) {
   const [representation, setRepresentation] = useState("auto");
   const files = asset.files;
   const previewFiles = representation === "auto" ? files : files.filter((file) => file.id === representation);
@@ -214,9 +217,10 @@ function AssetDetail({ asset }) {
           ["Rights statement", asset.rights_statement, true], ["Credit line", asset.credit_line, true],
           ["Source reference", asset.source_reference, true],
           ["Source URL", displayText(asset.source_url) ? <ExternalReference value={asset.source_url} /> : null, true],
-          ["External media identifier", asset.external_media_id], ["Derived-from asset ID", asset.derived_from_asset_id],
+          ["External media identifier", asset.external_media_id],
           ["Public-use permission", asset.public_use_status ? <PublicUseTag status={asset.public_use_status} /> : null, true],
         ]} />
+        <MediaAssetLineage asset={asset} onInspect={onInspect} />
       </section>
 
       <FileReferences files={files} />
@@ -235,39 +239,91 @@ function AssetDetail({ asset }) {
             </>
           ),
         }]} />
+        {deletion}
       </section>
     </div>
   );
 }
 
-export default function MediaAssetViewer({ assetId, title, onClose }) {
+export default function MediaAssetViewer({ assetId, title, onClose, onUpdated, onDeleted, registrationNotice }) {
   const [result, setResult] = useState(null);
   const [retry, setRetry] = useState(0);
-  const current = assetId != null && result?.id === assetId && result.retry === retry ? result : null;
+  const [editor, setEditor] = useState(null);
+  const [conflict, setConflict] = useState(null);
+  const [navigation, setNavigation] = useState(null);
+  const content = useRef(null);
+  const trail = navigation && navigation.root === assetId ? navigation.trail : [];
+  const viewed = trail[trail.length - 1] || { id: assetId, title };
+  const viewedId = viewed.id;
+  const current = viewedId != null && result?.id === viewedId && result.retry === retry ? result : null;
 
   useEffect(() => {
-    if (assetId == null) {
+    if (viewedId == null) {
       setResult(null);
+      setConflict(null);
+      setNavigation(null);
       return;
     }
+    if (content.current) content.current.parentElement.scrollTop = 0;
     const controller = new AbortController();
-    fetchMediaAsset(assetId, { signal: controller.signal }).then((data) => {
-      if (!controller.signal.aborted) setResult({ id: assetId, retry, data });
+    fetchMediaAsset(viewedId, { signal: controller.signal }).then((data) => {
+      if (!controller.signal.aborted) setResult({ id: viewedId, retry, data });
     }).catch((error) => {
       if (!controller.signal.aborted && error.name !== "AbortError") {
-        setResult({ id: assetId, retry, error: error.message, status: error.status });
+        setResult({ id: viewedId, retry, error: error.message, status: error.status });
       }
     });
     return () => controller.abort();
-  }, [assetId, retry]);
+  }, [viewedId, retry]);
 
+  function saveEdit(saved) {
+    setEditor(null);
+    setResult({ id: viewedId, retry, data: saved });
+    onUpdated(saved);
+  }
+
+  function refreshAfterConflict(message) {
+    setConflict({ id: viewedId, message });
+    setRetry((attempt) => attempt + 1);
+  }
+
+  const asset = current?.data;
+  const editing = editor?.id === viewedId && editor;
+  const heading = asset?.title || viewed.title || "Media asset";
+
+  function inspect(related) {
+    const earlier = trail.length ? trail.slice(0, -1) : [];
+    setConflict(null);
+    setNavigation({ root: assetId, trail: [...earlier, { id: viewedId, title: heading }, { id: related.id, title: related.title }] });
+  }
+
+  function goBack() {
+    setConflict(null);
+    setNavigation({ root: assetId, trail: trail.slice(0, -1) });
+  }
+
+  function finishDeletion() {
+    setConflict(null);
+    if (viewedId !== assetId) setNavigation({ root: assetId, trail: trail.filter(({ id }) => id !== viewedId) });
+    onDeleted(viewedId);
+  }
   return (
-    <Drawer open={assetId != null} onClose={onClose} width="min(1000px, 100%)"
-      title={current?.data?.title || title || "Media asset"}
-      classNames={{ header: "media-drawer-header", body: "media-drawer-body" }}>
-      {current?.data ? <AssetDetail key={assetId} asset={current.data} />
-        : current?.error ? <MediaLoadError error={current.error} status={current.status} title="Asset detail unavailable" onRetry={() => setRetry((attempt) => attempt + 1)} />
-        : assetId != null && <div className="media-state" role="status"><Spin size="small" /> Loading asset…</div>}
-    </Drawer>
+    <>
+      <Drawer open={assetId != null} onClose={() => { if (!editing) onClose(); }} width="min(1000px, 100%)"
+        title={heading} aria-label={heading}
+        extra={asset && onUpdated && <Button onClick={() => setEditor(asset)}>Edit metadata</Button>}
+        classNames={{ header: "media-drawer-header", body: "media-drawer-body" }}>
+        <div ref={content} className="media-viewer-content">
+          {trail.length > 1 && <Button size="small" className="media-lineage-back" onClick={goBack}>Back to previous asset</Button>}
+          {viewedId === assetId && registrationNotice && <Alert className="media-editor-notice" showIcon type="info" message={registrationNotice} />}
+          {conflict && conflict.id === viewedId && <Alert className="media-editor-notice" showIcon type="warning" message="The asset could not be deleted" description={conflict.message} />}
+          {asset ? <AssetDetail key={viewedId} asset={asset} onInspect={inspect}
+            deletion={onDeleted && <MediaAssetDeletion asset={asset} onDeleted={finishDeletion} onConflict={refreshAfterConflict} onInspect={inspect} />} />
+            : current?.error ? <MediaLoadError error={current.error} status={current.status} title="Asset detail unavailable" onRetry={() => setRetry((attempt) => attempt + 1)} />
+            : viewedId != null && <div className="media-state" role="status"><Spin size="small" /> Loading asset…</div>}
+        </div>
+      </Drawer>
+      {editing && <MediaAssetEditor asset={editing} onClose={() => setEditor(null)} onSaved={saveEdit} />}
+    </>
   );
 }
