@@ -1,0 +1,67 @@
+import { auth } from "../../firebase";
+import { apiUrl } from "./config";
+import { fetchMediaAsset, fetchMediaAssets } from "./media";
+
+jest.mock("../../firebase", () => ({ auth: { currentUser: null } }));
+
+const originalFetch = global.fetch;
+const assetId = "9007199254740993";
+
+beforeEach(() => {
+  global.fetch = jest.fn();
+  auth.currentUser = { getIdToken: jest.fn().mockResolvedValue("firebase-token") };
+});
+afterAll(() => { global.fetch = originalFetch; });
+
+test("uses the configured API with a Firebase bearer token and browses without a search term", async () => {
+  const data = { assets: [{ id: assetId }], pagination: { total: 1 } };
+  fetch.mockResolvedValue({ ok: true, json: async () => data });
+  const { signal } = new AbortController();
+
+  await expect(fetchMediaAssets({ page: 1, limit: 25, signal })).resolves.toEqual(data);
+  expect(auth.currentUser.getIdToken).toHaveBeenCalledTimes(1);
+  expect(fetch).toHaveBeenCalledWith(apiUrl("/api/media/assets?page=1&limit=25"), {
+    headers: { Authorization: "Bearer firebase-token" }, signal,
+  });
+});
+
+test("encodes backend search, filters, sorting and exact asset IDs", async () => {
+  const detail = { id: assetId, files: [] };
+  fetch.mockResolvedValueOnce({ ok: true, json: async () => ({ assets: [], pagination: { total: 0 } }) });
+  fetch.mockResolvedValueOnce({ ok: true, json: async () => detail });
+  await fetchMediaAssets({
+    q: "LACM 12 & wing", filters: { association_type: "specimen", specimen_reference_id: assetId, media_subtype: "" },
+    page: 2, limit: 50, sort: "title_asc",
+  });
+  const url = new URL(fetch.mock.calls[0][0]);
+  expect(url.pathname).toEqual("/api/media/assets");
+  expect(Object.fromEntries(url.searchParams)).toEqual({
+    q: "LACM 12 & wing", association_type: "specimen", specimen_reference_id: assetId,
+    page: "2", limit: "50", sort: "title_asc",
+  });
+  await expect(fetchMediaAsset(assetId)).resolves.toEqual(detail);
+  expect(fetch).toHaveBeenLastCalledWith(apiUrl(`/api/media/assets/${assetId}`), expect.any(Object));
+});
+
+test.each([
+  [401, "Your session could not be verified"],
+  [403, "Admin access is required"],
+  [404, "Media asset not found"],
+  [500, "Media asset not found"],
+])("reports HTTP %s with a usable error status", async (status, message) => {
+  fetch.mockResolvedValue({ ok: false, status, json: async () => ({ error: "Media asset not found" }) });
+  await expect(fetchMediaAsset(assetId)).rejects.toMatchObject({ status, message: expect.stringContaining(message) });
+});
+
+test("handles missing credentials, network failures, and cancellation", async () => {
+  const user = auth.currentUser;
+  auth.currentUser = null;
+  await expect(fetchMediaAssets()).rejects.toMatchObject({ status: 401 });
+  expect(fetch).not.toHaveBeenCalled();
+  auth.currentUser = user;
+  fetch.mockRejectedValueOnce(new TypeError("Network failure"));
+  await expect(fetchMediaAssets()).rejects.toThrow("Could not reach the media API");
+  const aborted = new DOMException("Aborted", "AbortError");
+  fetch.mockRejectedValueOnce(aborted);
+  await expect(fetchMediaAssets()).rejects.toBe(aborted);
+});

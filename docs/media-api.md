@@ -115,6 +115,7 @@ use assets. For a page beyond the last result, `assets` is empty and
       "id": "101",
       "uuid": "bf6dfffa-02cd-463a-ae30-5dcb14c466b7",
       "title": "Antenna in profile",
+      "creator": "Photographer name",
       "media_type": "StillImage",
       "media_subtype": null,
       "subject_part": "antenna",
@@ -123,7 +124,38 @@ use assets. For a page beyond the last result, `assets` is empty and
       "created_at": "2026-12-30T20:00:00.000Z",
       "updated_at": "2026-12-30T20:00:00.000Z",
       "file_count": 1,
+      "preview_files": [
+        {
+          "id": "220",
+          "repository_key": "hosting_public",
+          "file_role": "web",
+          "mime_type": "image/jpeg",
+          "availability_status": "unverified",
+          "preview_url": "https://johnhash.me/images/media/example.jpg"
+        }
+      ],
       "association_counts": { "specimen": 1, "character": 0, "character_state": 1, "description": 0, "taxon": 1 },
+      "association_summaries": {
+        "specimens": [
+          {
+            "specimen_reference_id": "22",
+            "institution_code": "LACM",
+            "collection_code": "ENT",
+            "catalog_number": "307233",
+            "specimen_label": null,
+            "voucher_identity": "LACM ENT 307233",
+            "workspace_identifications": [
+              { "workspace_id": "13", "workspace_name": "Example revision", "species_id": "31", "species_name": "Myriophora kungae" }
+            ]
+          }
+        ],
+        "characters": [],
+        "character_states": [
+          { "character_state_id": "41", "character_id": "18", "character_name": "Anepisternal setae", "state_name": "Small setulae" }
+        ],
+        "descriptions": [],
+        "taxa": [{ "id": "7", "scientific_name": "Myriophora", "taxon_rank": "genus", "species_id": null }]
+      },
       "match_reasons": [
         {
           "type": "specimen_identification",
@@ -139,6 +171,27 @@ use assets. For a page beyond the last result, `assets` is empty and
   "pagination": { "page": 1, "limit": 25, "total": 1, "total_pages": 1 }
 }
 ```
+
+Browse summaries include nullable `creator` and a `preview_files` array.
+Each array entry has the string file ID, repository, role, nullable MIME type,
+stored availability, and nullable resolved preview URL. Entries follow file ID
+order. Assets without files have an empty array and zero `file_count`. The
+backend loads these summaries together for the current results page. Asset
+detail supplies registered locations, filenames, and full verification metadata.
+
+`association_summaries` contains five arrays of registered links, including when
+`q` is omitted. Each array follows display order and then association ID. Reads
+batch associations and voucher identifications for the current results page.
+`association_counts` and `match_reasons` remain available. Captions, notes, and
+other association metadata are available in asset detail.
+
+| Summary array | Fields |
+| --- | --- |
+| `specimens` | `specimen_reference_id`, `institution_code`, `collection_code`, `catalog_number`, `specimen_label`, `voucher_identity`, and `workspace_identifications`. Each identification includes `workspace_id`, `workspace_name`, `species_id`, and `species_name`. Several workspaces can supply different identifications for one voucher. |
+| `characters` | `character_id`, `character_name`. |
+| `character_states` | `character_state_id`, `state_name`, parent `character_id` and `character_name`. |
+| `descriptions` | `description_id`, `species_id`, `species_name`, `workspace_id`, `workspace_name`, `interpretation_label`, and `sex_scope`. |
+| `taxa` | Association `id`, `scientific_name`, `taxon_rank`, and nullable `species_id`. These are explicit taxon links. |
 
 `match_reasons` describes text matches. It is empty when `q` is blank or
 omitted. Several rows or workspaces can contribute reasons for a single asset.
@@ -253,15 +306,58 @@ returns `409` until those relationships are removed. Taxonomy deletions also
 return `409` when media links protect the entity or records the database would
 otherwise cascade through.
 
-## Phase 2B integration
+## Phase 2B.1 Media Manager
 
-- Use the global browse endpoint for discovery and fetch detail when opening an asset.
-- Keep the numeric asset ID and stable UUID available for reference. Keep the context
-  type with each selected association ID so edits target the correct junction row.
-- Use inline registration from contextual screens when the scientific target is
-  already known. Use the same library for assets without an initial target.
-- Show workspace names alongside specimen identifications and show recorded direct
-  taxon names separately. Display the file's location, availability, preview URL,
-  and the asset's public-use status as independent fields.
-- Use a placeholder for assets without a usable preview. Treat filename matches
-  as discovery context. Use the curated association picker for identification.
+Open **Media Manager** from the Admin Dashboard or go to `/admin/media`.
+The read-only manager opens on the global gallery. Gallery and table share
+server-side search, filters, sorting, and pagination. Association type, subject
+part, and availability are visible in the main filter row. **More filters**
+contains media type, subtype, orientation, and public-use permission. Text filters
+use exact metadata values after trimming. **Clear filters** keeps the search
+query and sort order.
+
+Gallery cards show up to three named scientific association badges and a
+**+N more** badge for additional links. A search can prioritize a matching
+association badge. Character state tooltips name the parent definition.
+Specimen tooltips and viewer rows preserve workspace-specific identifications
+alongside the voucher identity. Opening a card or table row fetches full detail,
+including captions, file references, provenance, and expandable association,
+technical, and administrative metadata. Closing it keeps the current results.
+
+Gallery and table previews prefer a thumbnail, then a web representation, then
+a browser-compatible original. The viewer prefers web resolution and lets the
+reader select a specific representation or enlarge an image. The interface
+uses only API-resolved URLs. Images preserve their aspect ratio. A failed image
+load can fall back to another representation.
+
+### Storage, availability, permission, and publication
+
+| Concept | Meaning in the Media Manager |
+| --- | --- |
+| Registered location | Where a file reference points. `hosting_public` is **Publicly hosted**, `dropbox_archive` is **Private archive**, and `external_url` is **Externally hosted**. One asset can have a private original and a public web copy. An external host can impose its own access requirements. |
+| Recorded file availability | The backend's stored status for each representation. `unverified` is **Not yet checked**, `available` is **Available**, `missing` is **File not found**, and `unreachable` is **Repository unavailable**. An asset without references shows **No file registered**. |
+| Preview access | What the current browser can display from a resolved URL. An image load leaves the backend status intact. A Dropbox original can show **Private preview unavailable** while its file status is **Not yet checked** or **Available**. Unsupported formats and failed preview loads have separate messages. |
+| Public-use permission | Authorization to display the asset publicly on Phorid.net. `pending` is **Awaiting public approval**, `approved` is **Public display approved**, and `restricted` is **Public display restricted**. Signed-in access and redistribution rights are governed separately. |
+| Publication | Whether the asset actually appears on a public Phorid.net page. Publication is a separate action from recording permission or registering a hosted reference. |
+
+Legacy images already in the public Hosting.com repository can be registered
+while permission is awaiting review or restricted. The gallery and viewer flag
+these references with **Publicly hosted — public-use permission not reviewed**
+or **Publicly hosted — public display restricted**. A public repository controls
+access to its files independently of Phorid.net's public-display permission.
+Future creation of new public hosting copies will require prior public-use
+approval.
+
+### Manual verification
+
+1. Sign in as an admin, open the dashboard, and select **Media Manager**. Check
+   that it opens at `/admin/media` without selecting a workspace.
+2. Browse the gallery, try a known taxon or filename, and apply an association
+   or availability filter. On a multi-page result, change pages and switch
+   between gallery and table. Confirm that both views show the same results.
+3. Open an asset, enlarge a preview, and switch representations if there are
+   several. Check workspace names and captions against the saved associations.
+   Close the drawer and verify that the filters, view, and page are preserved.
+4. Where present, inspect an asset without a file, a Dropbox-only asset, or a
+   stored missing reference. Check the different preview messages. An empty
+   library and a search with zero matches have separate messages.

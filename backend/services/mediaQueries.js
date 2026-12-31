@@ -5,6 +5,7 @@ const { availabilityStatus, choice, fail, id, integer, publicUseStatus, text } =
 const associationTypes = Object.freeze({
   specimen: {
     table: "specimen_media", key: "specimen_reference_id", entity: "specimen_references", response: "specimens",
+    summary: "e.institution_code, e.collection_code, e.catalog_number, e.specimen_label",
     select: `e.reference_type, e.gbif_occurrence_key, e.publication_id, e.institution_code,
       e.collection_code, e.catalog_number, e.specimen_label`,
   },
@@ -23,7 +24,7 @@ const associationTypes = Object.freeze({
     select: `e.workspace_id, w.name AS workspace_name, e.species_id, s.genus, s.specific_epithet, s.working_name,
       e.interpretation_label, e.sex_scope`,
   },
-  taxon: { table: "taxon_media", key: "id", response: "taxa" },
+  taxon: { table: "taxon_media", key: "id", response: "taxa", summary: "m.scientific_name, m.taxon_rank, m.species_id" },
 });
 
 const rows = async (db, sql, params = []) => (await db.query(sql, params))[0];
@@ -51,11 +52,17 @@ const identifications = `specimen_media m
   JOIN workspace_specimen_identifications wi ON wi.specimen_reference_id = m.specimen_reference_id
   JOIN species s ON s.id = wi.species_id JOIN workspaces w ON w.id = wi.workspace_id`;
 const voucherName = "TRIM(CONCAT_WS(' ', e.institution_code, e.collection_code, e.catalog_number))";
+const voucherIdentity = (row) => [row.institution_code, row.collection_code, row.catalog_number].filter(Boolean).join(" ");
+
+function associationFrom({ table, key, entity, joins }) {
+  return `${table} m ${entity ? `JOIN ${entity} e ON e.id = m.${key}` : ""} ${joins || ""}`;
+}
 
 async function associations(db, assetId, type, associationId) {
-  const { table, key, entity, joins, select } = associationTypes[type];
+  const definition = associationTypes[type];
+  const { key, select } = definition;
   const result = await rows(db, `SELECT m.*${select ? `, ${select}` : ""}
-    FROM ${table} m ${entity ? `JOIN ${entity} e ON e.id = m.${key}` : ""} ${joins || ""}
+    FROM ${associationFrom(definition)}
     WHERE m.media_asset_id = ?${associationId ? ` AND m.${key} = ?` : ""}
     ORDER BY m.display_order, m.${key}`, associationId ? [assetId, associationId] : [assetId]);
   if (type === "description") return result.map(withSpeciesName);
@@ -72,7 +79,7 @@ async function associations(db, assetId, type, associationId) {
   }
   return result.map((row) => ({
     ...serialize(row),
-    voucher_identity: [row.institution_code, row.collection_code, row.catalog_number].filter(Boolean).join(" "),
+    voucher_identity: voucherIdentity(row),
     workspace_identifications: bySpecimen.get(String(row.specimen_reference_id)) || [],
   }));
 }
@@ -215,25 +222,62 @@ async function addMatchReasons(db, assets, pattern) {
   }
 }
 
+async function addAssociationSummaries(db, assets, ids) {
+  const list = placeholders(ids);
+  const specimenLinks = new Map();
+  for (const [type, definition] of Object.entries(associationTypes)) {
+    const { key, response, summary, select } = definition;
+    const links = await rows(db, `SELECT m.media_asset_id, m.${key}, ${summary || select}
+      FROM ${associationFrom(definition)} WHERE m.media_asset_id IN (${list})
+      ORDER BY m.media_asset_id, m.display_order, m.${key}`, ids);
+    for (const { media_asset_id, ...row } of links) {
+      const asset = assets.get(String(media_asset_id));
+      const link = type === "description" ? withSpeciesName(row) : serialize(row);
+      if (type === "specimen") {
+        link.voucher_identity = voucherIdentity(row);
+        link.workspace_identifications = [];
+        specimenLinks.set(`${media_asset_id}:${link.specimen_reference_id}`, link);
+      }
+      asset.association_summaries[response].push(link);
+      asset.association_counts[type]++;
+    }
+  }
+  if (!specimenLinks.size) return;
+
+  // Keep each interpretation attached to the exact voucher link and its workspace.
+  const matches = await rows(db, `SELECT m.media_asset_id, wi.specimen_reference_id, wi.workspace_id, wi.species_id,
+      w.name AS workspace_name, s.genus, s.specific_epithet, s.working_name
+    FROM ${identifications} WHERE m.media_asset_id IN (${list})
+    ORDER BY m.media_asset_id, wi.specimen_reference_id, w.name, w.id`, ids);
+  for (const { media_asset_id, specimen_reference_id, ...row } of matches) {
+    specimenLinks.get(`${media_asset_id}:${specimen_reference_id}`).workspace_identifications.push(withSpeciesName(row));
+  }
+}
+
 async function listAssets(db, query) {
   const { where, params, pattern, pageNumber, pageSize, order } = filters(query);
   // EXISTS predicates keep the outer relation at exactly one row per asset.
   const [{ total }] = await rows(db, `SELECT COUNT(*) AS total FROM media_assets a ${where}`, params);
-  const counts = Object.values(associationTypes).map(({ table }) =>
-    `(SELECT COUNT(*) FROM ${table} m WHERE m.media_asset_id = a.id) AS ${table}_count`);
-  const result = await rows(db, `SELECT a.id, a.uuid, a.title, a.media_type, a.media_subtype, a.subject_part,
-      a.subject_orientation, a.public_use_status, a.created_at, a.updated_at, ${counts.join(", ")},
-      (SELECT COUNT(*) FROM media_files m WHERE m.media_asset_id = a.id) AS file_count
+  const result = await rows(db, `SELECT a.id, a.uuid, a.title, a.creator, a.media_type, a.media_subtype, a.subject_part,
+      a.subject_orientation, a.public_use_status, a.created_at, a.updated_at
     FROM media_assets a ${where} ORDER BY ${order} LIMIT ? OFFSET ?`, [...params, pageSize, (pageNumber - 1) * pageSize]);
-  const assets = new Map(result.map((row) => {
-    const association_counts = Object.fromEntries(Object.entries(associationTypes).map(([type, { table }]) => {
-      const key = `${table}_count`;
-      const value = Number(row[key]);
-      delete row[key];
-      return [type, value];
-    }));
-    return [String(row.id), { ...serialize(row), file_count: Number(row.file_count), association_counts, match_reasons: [] }];
-  }));
+  const assets = new Map(result.map((row) => [String(row.id), {
+    ...serialize(row), file_count: 0, preview_files: [],
+    association_counts: Object.fromEntries(Object.keys(associationTypes).map((type) => [type, 0])),
+    association_summaries: Object.fromEntries(Object.values(associationTypes).map(({ response }) => [response, []])),
+    match_reasons: [],
+  }]));
+  if (assets.size) {
+    const ids = [...assets.keys()];
+    const files = await rows(db, `SELECT media_asset_id, id, repository_key, storage_key, file_role, mime_type, availability_status
+      FROM media_files WHERE media_asset_id IN (${placeholders(ids)}) ORDER BY media_asset_id, id`, ids);
+    for (const { media_asset_id, storage_key, ...file } of files) {
+      const asset = assets.get(String(media_asset_id));
+      asset.preview_files.push({ ...serialize(file), preview_url: resolveMediaUrl(file.repository_key, storage_key) });
+      asset.file_count++;
+    }
+    await addAssociationSummaries(db, assets, ids);
+  }
   if (pattern && assets.size) await addMatchReasons(db, assets, pattern);
   return { assets: [...assets.values()], pagination: { page: pageNumber, limit: pageSize, total: Number(total), total_pages: Math.ceil(total / pageSize) } };
 }

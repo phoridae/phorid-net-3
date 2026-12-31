@@ -1,6 +1,6 @@
 import React from "react";
 import { Card, Row, Col, Typography } from "antd";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 
 const { Title } = Typography;
 
@@ -49,6 +49,13 @@ const AdminDashboard = () => {
             >
               Manage species, specimens, characters, observations, descriptions, and identification keys.
             </Card>
+          </Col>
+          <Col xs={24} sm={12} md={12} lg={6}>
+            <Link to="/admin/media" aria-label="Media Manager">
+              <Card hoverable title="Media Manager">
+                Browse the global scientific media library.
+              </Card>
+            </Link>
           </Col>
         </Row>
       </div>

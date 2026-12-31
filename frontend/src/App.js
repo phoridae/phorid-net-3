@@ -17,6 +17,7 @@ import { AuthProvider } from "./auth/AuthContext";
 import ProtectedRoute from "./auth/ProtectedRoute";
 import Login from "./pages/Login";
 import AdminDashboard from "./pages/AdminDashboard";
+import MediaManager from "./pages/MediaManager";
 import TaxonomyWorkbench from "./pages/TaxonomyWorkbench";
 import KeyManager from "./components/taxonomy/KeyManager";
 import SpeciesManager from "./components/taxonomy/SpeciesManager";
@@ -50,6 +51,15 @@ export default function App() {
             element={
               <ProtectedRoute>
                 <AdminDashboard />
+              </ProtectedRoute>
+            }
+          />
+
+          <Route
+            path="/admin/media"
+            element={
+              <ProtectedRoute>
+                <MediaManager />
               </ProtectedRoute>
             }
           />

@@ -377,3 +377,100 @@ test("description regeneration preserves the exact media association", async () 
   assert.equal(regenerated.status, 200, regenerated.body?.error || regenerated.error?.message);
   assert.deepEqual((await media("GET", `/${asset.id}`)).body.descriptions, asset.descriptions);
 });
+
+test("browse adds creator and lightweight file summaries in one query for the selected page", async (t) => {
+  const originalBase = process.env.MEDIA_PUBLIC_BASE_URL;
+  process.env.MEDIA_PUBLIC_BASE_URL = "https://example.test/images/";
+  t.after(() => {
+    if (originalBase === undefined) delete process.env.MEDIA_PUBLIC_BASE_URL;
+    else process.env.MEDIA_PUBLIC_BASE_URL = originalBase;
+  });
+
+  const withFiles = await create({ title: "A media asset", creator: "Photographer", files: [
+    { repository_key: "hosting_public", storage_key: "media/full image.jpg", file_role: "web", mime_type: "image/jpeg", external_file_id: "detail only" },
+    { repository_key: "dropbox_archive", storage_key: "originals/full.tif", mime_type: "image/tiff" },
+  ] });
+  const metadataOnly = await create({ title: "B metadata asset" });
+  await create({ title: "C other page", files: [
+    { repository_key: "external_url", storage_key: "https://example.test/thumbnail.png", file_role: "thumbnail" },
+  ] });
+
+  const query = t.mock.method(fixture.db, "query");
+  const result = await search({ limit: 2, sort: "title_asc" }, [withFiles.id, metadataOnly.id]);
+  assert.equal(result.pagination.total, 3);
+  assert.equal(result.assets[0].creator, "Photographer");
+  assert.equal(result.assets[0].file_count, 2);
+  assert.deepEqual(result.assets[0].preview_files, [
+    { id: withFiles.files[0].id, file_role: "web", repository_key: "hosting_public", mime_type: "image/jpeg",
+      availability_status: "unverified", preview_url: "https://example.test/images/media/full%20image.jpg" },
+    { id: withFiles.files[1].id, file_role: "original", repository_key: "dropbox_archive", mime_type: "image/tiff",
+      availability_status: "unverified", preview_url: null },
+  ]);
+  assert.deepEqual(result.assets[1].preview_files, []);
+  assert.equal(result.assets[1].file_count, 0);
+  const fileReads = query.mock.calls.filter(({ arguments: [sql] }) => sql.includes("FROM media_files"));
+  assert.equal(fileReads.length, 1);
+  assert.deepEqual(fileReads[0].arguments[1], [withFiles.id, metadataOnly.id]);
+});
+
+test("browse batches named associations for the current page and preserves distinct definitions and workspace interpretations", async (t) => {
+  await seedVoucher();
+  await fixture.query("UPDATE species_descriptions SET interpretation_label = 'Ventral comparison' WHERE id = 1");
+  await fixture.query("INSERT INTO characters (id, name) VALUES (9007199254740993, 'Setae')");
+  await fixture.query("INSERT INTO character_states (id, character_id, name) VALUES (9007199254740994, 9007199254740993, 'Bare')");
+  const primary = await create({ title: "A linked asset", associations: [
+    { type: "specimen", specimen_reference_id: "1", caption: "Full detail only" },
+    { type: "character", character_id: "1", display_order: 4 },
+    { type: "character", character_id: "9007199254740993", display_order: 2 },
+    { type: "character_state", character_state_id: "1", display_order: 3 },
+    { type: "character_state", character_state_id: "9007199254740994", display_order: 1 },
+    { type: "description", description_id: "1" },
+    { type: "taxon", scientific_name: "Testphora alpha", taxon_rank: "species", species_id: "1" },
+  ] });
+  const second = await create({ title: "B shares a voucher", associations: [{ type: "specimen", specimen_reference_id: "1" }] });
+  const third = await create({ title: "C other page" });
+
+  const query = t.mock.method(fixture.db, "query");
+  const browse = await search({ sort: "title_asc", limit: 2 }, [primary.id, second.id]);
+  const associationReads = query.mock.calls.filter(({ arguments: [sql] }) =>
+    /FROM (specimen_media|character_media|character_state_media|description_media|taxon_media) m\b/.test(sql));
+  assert.equal(associationReads.length, 6);
+  for (const { arguments: [sql, bindings] } of associationReads) {
+    assert.match(sql, /m\.media_asset_id IN \(\?, \?\)/);
+    assert.deepEqual(bindings, [primary.id, second.id]);
+  }
+  assert.deepEqual(browse.pagination, { page: 1, limit: 2, total: 3, total_pages: 2 });
+  const [asset, shared] = browse.assets;
+  assert.deepEqual(asset.association_counts, { specimen: 1, character: 2, character_state: 2, description: 1, taxon: 1 });
+  assert.deepEqual(asset.match_reasons, []);
+  const { specimens, characters, character_states, descriptions, taxa } = asset.association_summaries;
+  assert.equal(specimens[0].voucher_identity, "LACM ENT P123");
+  assert.equal(Object.hasOwn(specimens[0], "caption"), false);
+  assert.deepEqual(specimens[0].workspace_identifications, [
+    { workspace_id: "1", workspace_name: "Canada", species_id: "1", species_name: "Testphora alpha" },
+    { workspace_id: "2", workspace_name: "USA", species_id: "2", species_name: "Otherphora sp. JH-04" },
+  ]);
+  assert.deepEqual(shared.association_summaries.specimens, specimens);
+  assert.deepEqual(shared.association_summaries.taxa, []);
+  assert.deepEqual(characters, [
+    { character_id: "9007199254740993", character_name: "Setae" },
+    { character_id: "1", character_name: "Setae" },
+  ]);
+  assert.deepEqual(character_states, [
+    { character_state_id: "9007199254740994", character_id: "9007199254740993", character_name: "Setae", state_name: "Bare" },
+    { character_state_id: "1", character_id: "1", character_name: "Setae", state_name: "Bare" },
+  ]);
+  assert.deepEqual(descriptions, [
+    { description_id: "1", species_id: "1", species_name: "Testphora alpha", workspace_id: "1",
+      workspace_name: "Canada", sex_scope: "female", interpretation_label: "Ventral comparison" },
+  ]);
+  assert.deepEqual(taxa, [
+    { id: primary.taxa[0].id, scientific_name: "Testphora alpha", taxon_rank: "species", species_id: "1" },
+  ]);
+
+  const next = await search({ sort: "title_asc", limit: 2, page: 2 }, [third.id]);
+  assert.deepEqual(next.assets[0].association_summaries, { specimens: [], taxa: [], characters: [], character_states: [], descriptions: [] });
+  const matched = await search({ q: "Testphora alpha", sort: "title_asc", limit: 1 }, [primary.id]);
+  assert.equal(matched.pagination.total, 2);
+  assert.deepEqual(matched.assets[0].association_summaries, asset.association_summaries);
+});
