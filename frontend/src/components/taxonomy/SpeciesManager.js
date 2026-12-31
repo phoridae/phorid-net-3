@@ -2,12 +2,10 @@ import React, { useEffect, useState } from "react";
 import { Alert, Button, Card, Checkbox, Empty, Form, Input, Modal, Popconfirm, Select, Space, Spin, Table, Tag, Typography } from "antd";
 import { useOutletContext } from "react-router-dom";
 import { addWorkspaceSpecies, createTaxonomySpecies, fetchWorkspaceSpecies, importWorkspaceSpecies, lookupTaxonomyTaxa, removeWorkspaceSpecies, searchTaxonomySpecies } from "../../utils/api/taxonomy";
+import { speciesName } from "../../utils/speciesName";
 
 const { Title, Paragraph, Text } = Typography;
-export function speciesName(species) {
-  const name = `${species.genus}${species.specific_epithet ? ` ${species.specific_epithet}` : ` sp.${species.working_name ? ` ${species.working_name}` : ""}`}`;
-  return species.specific_epithet && species.working_name ? `${name} (${species.working_name})` : name;
-}
+export { speciesName };
 const externalSpecies = (q, options) => lookupTaxonomyTaxa(q, "SPECIES", options);
 const externalGenera = (q, options) => lookupTaxonomyTaxa(q, "GENUS", options);
 

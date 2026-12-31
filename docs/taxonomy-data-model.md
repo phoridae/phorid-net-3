@@ -300,3 +300,32 @@ from any cell where they exist, including when filtered out of the preview. The
 page shows possible cells, occupied cells, unscored cells, and independent assertion
 count using all observations on the page. Changing a display filter or the source
 visibility toggle affects the presentation only.
+
+## Global media library
+
+The seven media tables share the taxonomy database and have global scope.
+An asset may exist with zero files and zero scientific associations. Workspace
+context enters through linked descriptions or the current identifications of
+linked specimens.
+
+| Table | Identity and relationships |
+| --- | --- |
+| `media_assets` | Permanent numeric ID and unique server-generated UUID. Stores descriptive, technical, rights, and attribution metadata, public-use status, and an optional reference to a parent asset. |
+| `media_files` | Registers one representation and its repository-relative key or external URL, role, filenames, technical metadata, and recorded availability. Several files can refer to the same asset. |
+| `specimen_media` | Composite key links an asset to a global specimen voucher. Each workspace can continue to identify that voucher independently. |
+| `character_media` | Composite key links an asset to one exact global character definition. |
+| `character_state_media` | Composite key links an asset to one exact state of a character. |
+| `description_media` | Composite key links an asset to one exact species description and its interpretation context. Regeneration keeps the same description ID and media links. |
+| `taxon_media` | Separate association ID. Records a scientific name and rank, with optional GBIF, COL XR, or curated local species identifiers. Non-null identifiers are unique within an asset. The association retains the recorded name. |
+
+All five association tables support contextual captions, display order, and
+creator attribution. A voucher link does not expand into description links.
+A character link does not expand into state links. Media links are separate
+from specimen assertions, description synthesis inputs, and key selection.
+
+Media foreign keys restrict deletion of referenced assets and scientific
+entities, including entities reached through a taxonomy cascade. The API
+returns a conflict while such links exist. A file record can be removed
+independently of its physical representation. File locations, known
+availability, and public-use permission are separate from scientific metadata
+and attribution. [Media API contract](media-api.md)

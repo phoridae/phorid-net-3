@@ -37,6 +37,9 @@ for table, definition in re.findall(r'CREATE TABLE `(\w+)` \(\n([\s\S]*?)\n\)', 
         column = re.sub(r'(?<=` )(?:tinyint|int)\b(?:\(\d+\))?(?: UNSIGNED)?', 'INTEGER', column)
         column = re.sub(r'decimal\(\d+,\d+\)', 'NUMERIC', column)
         column = re.sub(r'varchar\(\d+\)|\btimestamp\b', 'TEXT', column)
+        column = re.sub(r' CHARACTER SET \w+ COLLATE \w+', '', column)
+        # MariaDB's JSON_VALID(NULL) yields NULL, which passes the CHECK.
+        column = re.sub(r'CHECK \(json_valid\((`\w+`)\)\)', r'CHECK (\1 IS NULL OR json_valid(\1))', column)
         column = column.replace(' ON UPDATE current_timestamp()', '').replace('current_timestamp()', 'CURRENT_TIMESTAMP')
         if name == 'id' and auto_id:
             column = '`id` INTEGER PRIMARY KEY AUTOINCREMENT'
@@ -100,6 +103,11 @@ for line in sys.stdin:
                 connection.close()
             connection = sqlite3.connect(':memory:', isolation_level=None)
             connection.row_factory = sqlite3.Row
+            connection.create_function('LOWER', 1, lambda value: str(value).lower() if value is not None else None)
+            connection.create_function('CONCAT_WS', -1, lambda sep, *values: sep.join(str(value) for value in values if value is not None))
+            connection.create_function('CONCAT', -1, lambda *values: ''.join(str(value) for value in values) if None not in values else None)
+            connection.create_function('GET_LOCK', 2, lambda name, timeout: 1)
+            connection.create_function('RELEASE_LOCK', 1, lambda name: 1)
             connection.execute('PRAGMA foreign_keys = ON')
             connection.executescript(SCHEMA)
             if action == 'reset':
@@ -110,11 +118,15 @@ for line in sys.stdin:
             result = None
         else:
             statement = request['sql'].replace(' FOR UPDATE', '').replace('LAST_INSERT_ID()', 'last_insert_rowid()')
+            statement = statement.replace(' AS BINARY)', ' AS BLOB)')
             cursor = connection.execute(statement, request.get('params', []))
             result = [serialize_row(row) for row in cursor.fetchall()] if cursor.description else {'affectedRows': cursor.rowcount}
         print(json.dumps({'result': result}), flush=True)
     except Exception as error:
         code = None
         if isinstance(error, sqlite3.IntegrityError):
-            code = 'ER_DUP_ENTRY' if 'UNIQUE' in str(error) else 'ER_ROW_IS_REFERENCED_2'
+            if 'UNIQUE' in str(error):
+                code = 'ER_DUP_ENTRY'
+            elif 'FOREIGN KEY' in str(error):
+                code = 'ER_ROW_IS_REFERENCED_2'
         print(json.dumps({'error': str(error), 'code': code}), flush=True)

@@ -38,7 +38,10 @@ function createTaxonomyFixture() {
   } };
   require.cache[require.resolve("../../dbGbif")] = { exports: { query: (...args) => db.query(...args) } };
   require.cache[require.resolve("../../services/firebaseAdmin")] = { exports: {
-    auth: () => ({ verifyIdToken: async (token) => ({ uid: token === "other-admin" ? "taxonomist-b" : "editor", admin: ["admin", "other-admin"].includes(token) }) }),
+    auth: () => ({ verifyIdToken: async (token) => {
+      if (token === "invalid") throw new Error("Invalid fixture token");
+      return { uid: token === "other-admin" ? "taxonomist-b" : "editor", admin: ["admin", "other-admin"].includes(token) };
+    } }),
   } };
 
   const router = require("../../routes/taxonomyEditing");

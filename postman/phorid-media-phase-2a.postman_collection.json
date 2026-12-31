@@ -1,0 +1,2820 @@
+{
+  "info": {
+    "name": "Phorid.net Phase 2A - Live Media Sanity",
+    "description": "Run the complete collection in the Postman Collection Runner with one iteration. Set baseUrl and a current Firebase adminToken, keep variable values, and allow the Cleanup folder to finish. See docs/media-postman.md for instructions and interrupted-run recovery. Existing scientific records are read for discovery and reused as media link targets.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{adminToken}}",
+        "type": "string"
+      }
+    ]
+  },
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "const inputs = pm.collectionVariables;",
+          "const base = String(pm.iterationData.get(\"baseUrl\") ?? pm.environment.get(\"baseUrl\") ??",
+          "    inputs.get(\"baseUrl\") ?? \"\").trim().replace(/\\/+$/, \"\");",
+          "pm.variables.set(\"baseUrl\", base);",
+          "",
+          "// IDs and the run token come only from this collection, even with an active environment.",
+          "const tracked = [\"runToken\", \"runBaseUrl\", \"workspaceId\", \"characterPage\", \"workspaceQueue\", \"specimenId\", \"characterId\", \"characterStateId\", \"descriptionId\", \"missingAssetId\", \"mediaAssetId\", \"mediaAssetUuid\", \"metadataAssetId\", \"metadataAssetUuid\", \"originalFileId\", \"thumbnailFileId\", \"specimenAssociationId\", \"characterAssociationId\", \"characterStateAssociationId\", \"descriptionAssociationId\", \"taxonAssociationId\"];",
+          "for (const name of tracked) {",
+          "    pm.variables.set(name, inputs.get(name) || \"\");",
+          "}",
+          "pm.variables.set(\"queryRunToken\", (inputs.get(\"runToken\") || \"\").toUpperCase());",
+          "if (pm.info.requestName !== \"Start run and verify admin access\") {",
+          "    const active = inputs.get(\"runBaseUrl\");",
+          "    const token = inputs.get(\"runToken\") || \"\";",
+          "    if (pm.variables.get(\"mediaSanityBlocked\") === \"yes\" || !active) {",
+          "        pm.execution.skipRequest();",
+          "    } else if (base !== active || !/^media-sanity-[0-9a-f-]{36}$/i.test(token)) {",
+          "        pm.test(\"Use the original API base URL and run token\", () => {",
+          "            throw new Error(\"The saved run belongs to another API base URL or has an invalid run token.\");",
+          "        });",
+          "        pm.execution.skipRequest();",
+          "    }",
+          "}"
+        ]
+      }
+    }
+  ],
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:8080",
+      "type": "string",
+      "description": "Local API origin."
+    },
+    {
+      "key": "adminToken",
+      "value": "",
+      "type": "string",
+      "description": "Firebase ID token for an admin. Set locally in Postman."
+    },
+    {
+      "key": "nonAdminToken",
+      "value": "",
+      "type": "string",
+      "description": "Optional Firebase ID token for the 403 test."
+    },
+    {
+      "key": "discoveryWorkspaceId",
+      "value": "",
+      "type": "string",
+      "description": "Optional existing workspace to try first during discovery."
+    },
+    {
+      "key": "runToken",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "runBaseUrl",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "workspaceId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "characterPage",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "workspaceQueue",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "specimenId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "characterId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "characterStateId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "descriptionId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "missingAssetId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "mediaAssetId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "mediaAssetUuid",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "metadataAssetId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "metadataAssetUuid",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "originalFileId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "thumbnailFileId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "specimenAssociationId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "characterAssociationId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "characterStateAssociationId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "descriptionAssociationId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "taxonAssociationId",
+      "value": "",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "Authentication",
+      "description": "",
+      "item": [
+        {
+          "name": "Start run and verify admin access",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const active = pm.collectionVariables.get(\"runBaseUrl\");",
+                  "const token = String(pm.variables.get(\"adminToken\") || \"\").trim();",
+                  "const base = String(pm.variables.get(\"baseUrl\") || \"\");",
+                  "if (active || !token || !/^https?:\\/\\/[^\\s/?#]+(?:\\/[^\\s?#]*)?$/.test(base)) {",
+                  "    pm.variables.set(\"mediaSanityBlocked\", \"yes\");",
+                  "    pm.test(\"A fresh run, API URL, and admin token are required\", () => {",
+                  "        if (active) throw new Error(\"Run the Cleanup folder for the saved run before starting again.\");",
+                  "        throw new Error(\"Set baseUrl and a current adminToken.\");",
+                  "    });",
+                  "    pm.execution.skipRequest();",
+                  "} else {",
+                  "    pm.variables.unset(\"mediaSanityBlocked\");",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Admin bearer token can browse the global library\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    const vars = pm.collectionVariables;",
+                  "    for (const name of [\"runToken\", \"runBaseUrl\", \"workspaceId\", \"characterPage\", \"workspaceQueue\", \"specimenId\", \"characterId\", \"characterStateId\", \"descriptionId\", \"missingAssetId\", \"mediaAssetId\", \"mediaAssetUuid\", \"metadataAssetId\", \"metadataAssetUuid\", \"originalFileId\", \"thumbnailFileId\", \"specimenAssociationId\", \"characterAssociationId\", \"characterStateAssociationId\", \"descriptionAssociationId\", \"taxonAssociationId\"]) vars.unset(name);",
+                  "    vars.set(\"runToken\", \"media-sanity-\" + pm.variables.replaceIn(\"{{$guid}}\").toLowerCase());",
+                  "    vars.set(\"runBaseUrl\", pm.variables.get(\"baseUrl\"));",
+                  "    pm.test(\"Browse returns an asset array and pagination without workspace selection\", () => {",
+                  "        pm.expect(data.assets).to.be.an(\"array\");",
+                  "        pm.expect(data.pagination.limit).to.eql(1);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets?limit=1",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets"
+              ],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "1"
+                }
+              ]
+            },
+            "description": "Starts a new run after successful admin access. Run Cleanup first if this collection still has an active run."
+          },
+          "response": []
+        },
+        {
+          "name": "Missing token is rejected",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"No inherited authorization was sent\", () => pm.response.to.have.status(401));",
+                  "if (pm.response.code === 401) {",
+                  "    const data = pm.response.json();",
+                  "    pm.test(\"Controlled error\", () => pm.expect(data.error).to.match(/missing auth token/i));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Invalid token is rejected",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"An invalid token receives 401\", () => pm.response.to.have.status(401));",
+                  "if (pm.response.code === 401) {",
+                  "    const data = pm.response.json();",
+                  "    pm.test(\"Controlled error\", () => pm.expect(data.error).to.match(/invalid or expired auth token/i));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer invalid"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Verified non-admin is rejected",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!String(pm.variables.get(\"nonAdminToken\") || \"\").trim()) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"A verified non-admin receives 403\", () => pm.response.to.have.status(403));",
+                  "if (pm.response.code === 403) {",
+                  "    const data = pm.response.json();",
+                  "    pm.test(\"Controlled error\", () => pm.expect(data.error).to.match(/admin access required/i));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{nonAdminToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets"
+              ]
+            },
+            "description": "Optional. Set nonAdminToken to the Firebase ID token of a verified non-admin account.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Discover existing records",
+      "description": "",
+      "item": [
+        {
+          "name": "Discover workspaces",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"List accessible workspaces\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    const vars = pm.collectionVariables;",
+                  "    const ids = data.map(workspace => workspace.id).filter(id => typeof id === \"string\" && /^[1-9]\\d*$/.test(id));",
+                  "    const preferred = String(pm.variables.get(\"discoveryWorkspaceId\") || \"\").trim();",
+                  "    if (ids.includes(preferred)) ids.unshift(ids.splice(ids.indexOf(preferred), 1)[0]);",
+                  "    if (ids.length) {",
+                  "        vars.set(\"workspaceId\", ids[0]);",
+                  "        vars.set(\"workspaceQueue\", JSON.stringify(ids.slice(1)));",
+                  "        vars.set(\"characterPage\", \"1\");",
+                  "    }",
+                  "    pm.test(\"Workspace available for discovery\", () => pm.expect(ids.length).to.be.above(0));",
+                  "    if (preferred) pm.test(\"Preferred workspace is available\", () => pm.expect(ids).to.include(preferred));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/taxonomy/workspaces",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "taxonomy",
+                "workspaces"
+              ]
+            },
+            "description": ""
+          },
+          "response": []
+        },
+        {
+          "name": "Discover an existing voucher",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"List existing vouchers\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    const specimen = data.find(item => typeof item.id === \"string\" && /^[1-9]\\d*$/.test(item.id));",
+                  "    if (specimen) pm.collectionVariables.set(\"specimenId\", specimen.id);",
+                  "    pm.test(\"Existing voucher available\", () => pm.expect(Boolean(specimen)).to.eql(true));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/taxonomy/specimen-references/search",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "taxonomy",
+                "specimen-references",
+                "search"
+              ]
+            },
+            "description": "Reads the global voucher registry. The discovery uses a registered specimen without changing its identification."
+          },
+          "response": []
+        },
+        {
+          "name": "Discover a character and an exact state",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"workspaceId\", \"characterPage\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Read global character definitions\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    const vars = pm.collectionVariables;",
+                  "    const definition = data.characters.find(character => character.states.length);",
+                  "    if (definition) {",
+                  "        vars.set(\"characterId\", definition.id);",
+                  "        vars.set(\"characterStateId\", definition.states[0].id);",
+                  "        pm.test(\"An existing character and one of its states were selected\", () => {",
+                  "            pm.expect(definition.states[0].character_id).to.eql(definition.id);",
+                  "        });",
+                  "    } else if (data.pagination.page * data.pagination.page_size < data.pagination.total_characters) {",
+                  "        vars.set(\"characterPage\", String(data.pagination.page + 1));",
+                  "        pm.execution.setNextRequest(pm.info.requestName);",
+                  "    } else {",
+                  "        pm.test(\"Existing categorical character with a state is required\", () => {",
+                  "            throw new Error(\"No eligible character and state found.\");",
+                  "        });",
+                  "    }",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/taxonomy/workspaces/{{workspaceId}}/character-library?filter=all&page_size=100&page={{characterPage}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "taxonomy",
+                "workspaces",
+                "{{workspaceId}}",
+                "character-library"
+              ],
+              "query": [
+                {
+                  "key": "filter",
+                  "value": "all"
+                },
+                {
+                  "key": "page_size",
+                  "value": "100"
+                },
+                {
+                  "key": "page",
+                  "value": "{{characterPage}}"
+                }
+              ]
+            },
+            "description": "Browses the global character library through the taxonomy API and pages until a definition with a state is found."
+          },
+          "response": []
+        },
+        {
+          "name": "Discover an existing description",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"workspaceId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Read descriptions in the selected workspace\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    const vars = pm.collectionVariables;",
+                  "    const description = data.find(item => typeof item.id === \"string\" && /^[1-9]\\d*$/.test(item.id));",
+                  "    const remaining = JSON.parse(vars.get(\"workspaceQueue\") || \"[]\");",
+                  "    if (description) {",
+                  "        vars.set(\"descriptionId\", description.id);",
+                  "        pm.test(\"An existing description was selected\", () => {",
+                  "            pm.expect(description.workspace_id).to.eql(vars.get(\"workspaceId\"));",
+                  "        });",
+                  "    } else if (remaining.length) {",
+                  "        vars.set(\"workspaceId\", remaining.shift());",
+                  "        vars.set(\"workspaceQueue\", JSON.stringify(remaining));",
+                  "        pm.execution.setNextRequest(pm.info.requestName);",
+                  "    } else {",
+                  "        pm.test(\"An existing description is required\", () => {",
+                  "            throw new Error(\"No saved description was found in an accessible workspace.\");",
+                  "        });",
+                  "    }",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/taxonomy/workspaces/{{workspaceId}}/descriptions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "taxonomy",
+                "workspaces",
+                "{{workspaceId}}",
+                "descriptions"
+              ]
+            },
+            "description": "Tries the accessible workspaces in order until a saved description is found."
+          },
+          "response": []
+        },
+        {
+          "name": "Find a previously recorded missing file",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Browse the read-only missing status filter\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    if (data.assets.length) {",
+                  "        pm.collectionVariables.set(\"missingAssetId\", data.assets[0].id);",
+                  "    } else {",
+                  "        pm.test.skip(\"Missing file detail needs a pre-existing missing record\", () => {});",
+                  "    }",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets?availability_status=missing&limit=1",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets"
+              ],
+              "query": [
+                {
+                  "key": "availability_status",
+                  "value": "missing"
+                },
+                {
+                  "key": "limit",
+                  "value": "1"
+                }
+              ]
+            },
+            "description": "Read-only optional coverage for an already-recorded missing file."
+          },
+          "response": []
+        },
+        {
+          "name": "Read the existing missing file status",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"missingAssetId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"An asset with a missing file remains readable\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    pm.test(\"File retains its recorded missing status\", () => {",
+                  "        pm.expect(data.files.some(file => file.availability_status === \"missing\")).to.eql(true);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{missingAssetId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{missingAssetId}}"
+              ]
+            },
+            "description": "Reads media detail only. This request never follows a preview URL."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Assets",
+      "description": "",
+      "item": [
+        {
+          "name": "Create linked test asset",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"mediaAssetId\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Asset created\", () => pm.response.to.have.status(201));",
+                  "if (pm.response.code === 201) {",
+                  "    const data = pm.response.json();",
+                  "    const vars = pm.collectionVariables;",
+                  "    const ownsTitle = data.title === vars.get(\"runToken\") + \" 01 media\";",
+                  "    if (ownsTitle && typeof data.id === \"string\" && /^[1-9]\\d*$/.test(data.id)) {",
+                  "        vars.set(\"mediaAssetId\", data.id);",
+                  "        vars.set(\"mediaAssetUuid\", data.uuid);",
+                  "    }",
+                  "    pm.test(\"New asset has server-assigned identity, attribution and defaults\", () => {",
+                  "        pm.expect(ownsTitle).to.eql(true);",
+                  "        pm.expect(data.id).to.be.a(\"string\").and.match(/^[1-9]\\d*$/);",
+                  "        pm.expect(data.uuid).to.match(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);",
+                  "        pm.expect(data.created_by_uid).to.be.a(\"string\").and.not.eql(\"\");",
+                  "        pm.expect(data.media_type).to.eql(\"StillImage\");",
+                  "        pm.expect(data.public_use_status).to.eql(\"pending\");",
+                  "    });",
+                  "    pm.test(\"New asset is valid with no files or scientific links\", () => {",
+                  "        for (const key of [\"files\", \"specimens\", \"characters\", \"character_states\", \"descriptions\", \"taxa\"]) pm.expect(data[key], key).to.eql([]);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"{{runToken}} 01 media\",\n  \"subject_orientation\": \"lateral\",\n  \"description\": \"Temporary media sanity record\",\n  \"metadata_json\": {\n    \"sanity_run\": \"{{runToken}}\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Create metadata-only asset",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"metadataAssetId\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Asset created\", () => pm.response.to.have.status(201));",
+                  "if (pm.response.code === 201) {",
+                  "    const data = pm.response.json();",
+                  "    const vars = pm.collectionVariables;",
+                  "    const ownsTitle = data.title === vars.get(\"runToken\") + \" 02 metadata\";",
+                  "    if (ownsTitle && typeof data.id === \"string\" && /^[1-9]\\d*$/.test(data.id)) {",
+                  "        vars.set(\"metadataAssetId\", data.id);",
+                  "        vars.set(\"metadataAssetUuid\", data.uuid);",
+                  "    }",
+                  "    pm.test(\"New asset has server-assigned identity, attribution and defaults\", () => {",
+                  "        pm.expect(ownsTitle).to.eql(true);",
+                  "        pm.expect(data.id).to.be.a(\"string\").and.match(/^[1-9]\\d*$/);",
+                  "        pm.expect(data.uuid).to.match(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);",
+                  "        pm.expect(data.created_by_uid).to.be.a(\"string\").and.not.eql(\"\");",
+                  "        pm.expect(data.media_type).to.eql(\"StillImage\");",
+                  "        pm.expect(data.public_use_status).to.eql(\"pending\");",
+                  "    });",
+                  "    pm.test(\"New asset is valid with no files or scientific links\", () => {",
+                  "        for (const key of [\"files\", \"specimens\", \"characters\", \"character_states\", \"descriptions\", \"taxa\"]) pm.expect(data[key], key).to.eql([]);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"{{runToken}} 02 metadata\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Read metadata-only asset detail",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"metadataAssetId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Metadata-only asset is readable\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    pm.test(\"Detail keeps the UUID and empty relationship arrays\", () => {",
+                  "        pm.expect(data.uuid).to.eql(pm.collectionVariables.get(\"metadataAssetUuid\"));",
+                  "        for (const key of [\"files\", \"specimens\", \"characters\", \"character_states\", \"descriptions\", \"taxa\"]) pm.expect(data[key], key).to.eql([]);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{metadataAssetId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{metadataAssetId}}"
+              ]
+            },
+            "description": ""
+          },
+          "response": []
+        },
+        {
+          "name": "Update asset metadata",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Partial metadata update succeeds\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    pm.test(\"PATCH clears nullable text and preserves omitted fields and identity\", () => {",
+                  "        const vars = pm.collectionVariables;",
+                  "        pm.expect(data.id).to.eql(vars.get(\"mediaAssetId\"));",
+                  "        pm.expect(data.uuid).to.eql(vars.get(\"mediaAssetUuid\"));",
+                  "        pm.expect(data.description).to.eql(null);",
+                  "        pm.expect(data.subject_orientation).to.eql(\"lateral\");",
+                  "        pm.expect(data.imaging_method).to.eql(\"sanity imaging metadata\");",
+                  "        pm.expect(data.metadata_json.sanity_run).to.eql(vars.get(\"runToken\"));",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{mediaAssetId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{mediaAssetId}}"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"description\": null,\n  \"imaging_method\": \"sanity imaging metadata\",\n  \"media_subtype\": \"sanity reference\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "File representations",
+      "description": "",
+      "item": [
+        {
+          "name": "Register absent hosting file metadata",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Hosting file registered\", () => pm.response.to.have.status(201));",
+                  "if (pm.response.code === 201) {",
+                  "    const data = pm.response.json();",
+                  "    const vars = pm.collectionVariables;",
+                  "    const run = vars.get(\"runToken\");",
+                  "    if (data.media_asset_id === vars.get(\"mediaAssetId\") && data.storage_key === \"media/\" + run + \" original.jpg\") {",
+                  "        vars.set(\"originalFileId\", data.id);",
+                  "    }",
+                  "    pm.test(\"Absent physical file stays unverified and preserves its original name\", () => {",
+                  "        pm.expect(data.id).to.be.a(\"string\").and.match(/^[1-9]\\d*$/);",
+                  "        pm.expect(data.media_asset_id).to.eql(vars.get(\"mediaAssetId\"));",
+                  "        pm.expect(data.original_filename).to.eql(run + \" original.jpg\");",
+                  "        pm.expect(data.availability_status).to.eql(\"unverified\");",
+                  "        pm.expect(data.last_checked_at).to.eql(null);",
+                  "        pm.expect(data.last_verified_at).to.eql(null);",
+                  "        if (data.preview_url !== null) pm.expect(data.preview_url).to.include(run + \"%20original.jpg\");",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{mediaAssetId}}/files",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{mediaAssetId}}",
+                "files"
+              ]
+            },
+            "description": "Registers a unique hosting path with no physical image. Phase 2A leaves the reference unverified.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"repository_key\": \"hosting_public\",\n  \"storage_key\": \"media/{{runToken}} original.jpg\",\n  \"file_role\": \"original\",\n  \"original_filename\": \"{{runToken}} original.jpg\",\n  \"mime_type\": \"image/jpeg\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Block asset deletion while a file is registered",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\", \"originalFileId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"File reference prevents deleting the asset\", () => pm.response.to.have.status(409));",
+                  "if (pm.response.code === 409) {",
+                  "    const data = pm.response.json();",
+                  "    pm.test(\"Controlled error\", () => pm.expect(data.error).to.match(/file references/i));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{mediaAssetId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{mediaAssetId}}"
+              ]
+            },
+            "description": ""
+          },
+          "response": []
+        },
+        {
+          "name": "Register a thumbnail representation",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Second representation is registered\", () => pm.response.to.have.status(201));",
+                  "if (pm.response.code === 201) {",
+                  "    const data = pm.response.json();",
+                  "    const vars = pm.collectionVariables;",
+                  "    if (data.media_asset_id === vars.get(\"mediaAssetId\") &&",
+                  "        data.storage_key === \"https://example.invalid/\" + vars.get(\"runToken\") + \"-thumbnail.jpg\") {",
+                  "        vars.set(\"thumbnailFileId\", data.id);",
+                  "    }",
+                  "    pm.test(\"Thumbnail has an independent identity and unverified metadata\", () => {",
+                  "        pm.expect(data.id).to.be.a(\"string\").and.match(/^[1-9]\\d*$/);",
+                  "        pm.expect(data.id).not.to.eql(vars.get(\"originalFileId\"));",
+                  "        pm.expect(data.media_asset_id).to.eql(vars.get(\"mediaAssetId\"));",
+                  "        pm.expect(data.file_role).to.eql(\"thumbnail\");",
+                  "        pm.expect(data.size_bytes).to.eql(\"5120\");",
+                  "        pm.expect(data.preview_url).to.eql(data.storage_key);",
+                  "        pm.expect(data.availability_status).to.eql(\"unverified\");",
+                  "        pm.expect(data.last_checked_at).to.eql(null);",
+                  "        pm.expect(data.last_verified_at).to.eql(null);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{mediaAssetId}}/files",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{mediaAssetId}}",
+                "files"
+              ]
+            },
+            "description": "Stores a URL under the reserved example.invalid domain. No request follows that URL.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"repository_key\": \"external_url\",\n  \"storage_key\": \"https://example.invalid/{{runToken}}-thumbnail.jpg\",\n  \"file_role\": \"thumbnail\",\n  \"width_px\": 160,\n  \"height_px\": 120,\n  \"size_bytes\": \"5120\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject a duplicate location across assets",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"metadataAssetId\", \"mediaAssetId\", \"originalFileId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Repository location is unique across assets\", () => pm.response.to.have.status(409));",
+                  "if (pm.response.code === 409) {",
+                  "    const data = pm.response.json();",
+                  "    pm.test(\"Conflict identifies the existing asset and file\", () => {",
+                  "        const vars = pm.collectionVariables;",
+                  "        pm.expect(data.error).to.include(\"asset \" + vars.get(\"mediaAssetId\") + \", file \" + vars.get(\"originalFileId\"));",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{metadataAssetId}}/files",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{metadataAssetId}}",
+                "files"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"repository_key\": \"hosting_public\",\n  \"storage_key\": \"media/{{runToken}} original.jpg\",\n  \"file_role\": \"other\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Patch file metadata",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\", \"thumbnailFileId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"File metadata is editable\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    pm.test(\"Role, location and verification state remain intact\", () => {",
+                  "        const vars = pm.collectionVariables;",
+                  "        pm.expect(data.id).to.eql(vars.get(\"thumbnailFileId\"));",
+                  "        pm.expect(data.file_role).to.eql(\"thumbnail\");",
+                  "        pm.expect(data.filename).to.eql(vars.get(\"runToken\") + \" thumb.jpg\");",
+                  "        pm.expect(data.storage_key).to.eql(\"https://example.invalid/\" + vars.get(\"runToken\") + \"-thumbnail.jpg\");",
+                  "        pm.expect(data.availability_status).to.eql(\"unverified\");",
+                  "        pm.expect(data.last_checked_at).to.eql(null);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{mediaAssetId}}/files/{{thumbnailFileId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{mediaAssetId}}",
+                "files",
+                "{{thumbnailFileId}}"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"filename\": \"{{runToken}} thumb.jpg\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject a client-supplied missing status",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\", \"originalFileId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Availability is read-only\", () => pm.response.to.have.status(400));",
+                  "if (pm.response.code === 400) {",
+                  "    const data = pm.response.json();",
+                  "    pm.test(\"Controlled error\", () => pm.expect(data.error).to.match(/availability_status/));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{mediaAssetId}}/files/{{originalFileId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{mediaAssetId}}",
+                "files",
+                "{{originalFileId}}"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"availability_status\": \"missing\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Scientific associations",
+      "description": "",
+      "item": [
+        {
+          "name": "Link specimen",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\", \"specimenId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Created specimen association\", () => pm.response.to.have.status(201));",
+                  "if (pm.response.code === 201) {",
+                  "    const data = pm.response.json();",
+                  "    const vars = pm.collectionVariables;",
+                  "    const ownsLink = data.media_asset_id === vars.get(\"mediaAssetId\") &&",
+                  "        data.caption === vars.get(\"runToken\") + \" specimen\";",
+                  "    if (ownsLink && typeof data.specimen_reference_id === \"string\") vars.set(\"specimenAssociationId\", data.specimen_reference_id);",
+                  "    pm.test(\"Association uses the expected target or stored taxon identity\", () => {",
+                  "        pm.expect(ownsLink).to.eql(true);",
+                  "        pm.expect(data.specimen_reference_id).to.be.a(\"string\").and.match(/^[1-9]\\d*$/);",
+                  "        pm.expect(data.voucher_identity).to.be.a(\"string\");",
+                  "        pm.expect(data.display_order).to.eql(2);",
+                  "        pm.expect(data.created_by_uid).to.be.a(\"string\").and.not.eql(\"\");",
+                  "        pm.expect(data.specimen_reference_id).to.eql(vars.get(\"specimenId\"));",
+                  "        pm.expect(data.workspace_identifications).to.be.an(\"array\");",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{mediaAssetId}}/associations/specimen",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{mediaAssetId}}",
+                "associations",
+                "specimen"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"specimen_reference_id\": \"{{specimenId}}\",\n  \"caption\": \"{{runToken}} specimen\",\n  \"display_order\": 2\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Link character",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\", \"characterId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Created character association\", () => pm.response.to.have.status(201));",
+                  "if (pm.response.code === 201) {",
+                  "    const data = pm.response.json();",
+                  "    const vars = pm.collectionVariables;",
+                  "    const ownsLink = data.media_asset_id === vars.get(\"mediaAssetId\") &&",
+                  "        data.caption === vars.get(\"runToken\") + \" character\";",
+                  "    if (ownsLink && typeof data.character_id === \"string\") vars.set(\"characterAssociationId\", data.character_id);",
+                  "    pm.test(\"Association uses the expected target or stored taxon identity\", () => {",
+                  "        pm.expect(ownsLink).to.eql(true);",
+                  "        pm.expect(data.character_id).to.be.a(\"string\").and.match(/^[1-9]\\d*$/);",
+                  "        pm.expect(data.character_name).to.be.a(\"string\");",
+                  "        pm.expect(data.display_order).to.eql(2);",
+                  "        pm.expect(data.created_by_uid).to.be.a(\"string\").and.not.eql(\"\");",
+                  "        pm.expect(data.character_id).to.eql(vars.get(\"characterId\"));",
+                  "",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{mediaAssetId}}/associations/character",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{mediaAssetId}}",
+                "associations",
+                "character"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"character_id\": \"{{characterId}}\",\n  \"caption\": \"{{runToken}} character\",\n  \"display_order\": 2\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Link character state",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\", \"characterStateId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Created character_state association\", () => pm.response.to.have.status(201));",
+                  "if (pm.response.code === 201) {",
+                  "    const data = pm.response.json();",
+                  "    const vars = pm.collectionVariables;",
+                  "    const ownsLink = data.media_asset_id === vars.get(\"mediaAssetId\") &&",
+                  "        data.caption === vars.get(\"runToken\") + \" character_state\";",
+                  "    if (ownsLink && typeof data.character_state_id === \"string\") vars.set(\"characterStateAssociationId\", data.character_state_id);",
+                  "    pm.test(\"Association uses the expected target or stored taxon identity\", () => {",
+                  "        pm.expect(ownsLink).to.eql(true);",
+                  "        pm.expect(data.character_state_id).to.be.a(\"string\").and.match(/^[1-9]\\d*$/);",
+                  "        pm.expect(data.state_name).to.be.a(\"string\");",
+                  "        pm.expect(data.display_order).to.eql(2);",
+                  "        pm.expect(data.created_by_uid).to.be.a(\"string\").and.not.eql(\"\");",
+                  "        pm.expect(data.character_state_id).to.eql(vars.get(\"characterStateId\"));",
+                  "        pm.expect(data.character_id).to.eql(vars.get(\"characterId\"));",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{mediaAssetId}}/associations/character_state",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{mediaAssetId}}",
+                "associations",
+                "character_state"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"character_state_id\": \"{{characterStateId}}\",\n  \"caption\": \"{{runToken}} character_state\",\n  \"display_order\": 2\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Link description",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\", \"descriptionId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Created description association\", () => pm.response.to.have.status(201));",
+                  "if (pm.response.code === 201) {",
+                  "    const data = pm.response.json();",
+                  "    const vars = pm.collectionVariables;",
+                  "    const ownsLink = data.media_asset_id === vars.get(\"mediaAssetId\") &&",
+                  "        data.caption === vars.get(\"runToken\") + \" description\";",
+                  "    if (ownsLink && typeof data.description_id === \"string\") vars.set(\"descriptionAssociationId\", data.description_id);",
+                  "    pm.test(\"Association uses the expected target or stored taxon identity\", () => {",
+                  "        pm.expect(ownsLink).to.eql(true);",
+                  "        pm.expect(data.description_id).to.be.a(\"string\").and.match(/^[1-9]\\d*$/);",
+                  "        pm.expect(data.species_name).to.be.a(\"string\");",
+                  "        pm.expect(data.display_order).to.eql(2);",
+                  "        pm.expect(data.created_by_uid).to.be.a(\"string\").and.not.eql(\"\");",
+                  "        pm.expect(data.description_id).to.eql(vars.get(\"descriptionId\"));",
+                  "        pm.expect(data.workspace_name).to.be.a(\"string\");",
+                  "        pm.expect(data.sex_scope).to.be.oneOf([\"general\", \"female\", \"male\"]);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{mediaAssetId}}/associations/description",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{mediaAssetId}}",
+                "associations",
+                "description"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"description_id\": \"{{descriptionId}}\",\n  \"caption\": \"{{runToken}} description\",\n  \"display_order\": 2\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Link taxon",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Created taxon association\", () => pm.response.to.have.status(201));",
+                  "if (pm.response.code === 201) {",
+                  "    const data = pm.response.json();",
+                  "    const vars = pm.collectionVariables;",
+                  "    const ownsLink = data.media_asset_id === vars.get(\"mediaAssetId\") &&",
+                  "        data.caption === vars.get(\"runToken\") + \" taxon\";",
+                  "    if (ownsLink && typeof data.id === \"string\") vars.set(\"taxonAssociationId\", data.id);",
+                  "    pm.test(\"Association uses the expected target or stored taxon identity\", () => {",
+                  "        pm.expect(ownsLink).to.eql(true);",
+                  "        pm.expect(data.id).to.be.a(\"string\").and.match(/^[1-9]\\d*$/);",
+                  "        pm.expect(data.scientific_name).to.be.a(\"string\");",
+                  "        pm.expect(data.display_order).to.eql(2);",
+                  "        pm.expect(data.created_by_uid).to.be.a(\"string\").and.not.eql(\"\");",
+                  "",
+                  "        pm.expect(data.scientific_name).to.eql(\"Phoridae\");",
+                  "        pm.expect(data.taxon_rank).to.eql(\"family\");",
+                  "        pm.expect(data.species_id).to.eql(null);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{mediaAssetId}}/associations/taxon",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{mediaAssetId}}",
+                "associations",
+                "taxon"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"scientific_name\": \"Phoridae\",\n  \"taxon_rank\": \"family\",\n  \"caption\": \"{{runToken}} taxon\",\n  \"display_order\": 2\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Update character state association order",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\", \"characterStateAssociationId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Association context is editable\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    pm.test(\"Order changes for the same exact state and caption is retained\", () => {",
+                  "        const vars = pm.collectionVariables;",
+                  "        pm.expect(data.character_state_id).to.eql(vars.get(\"characterStateAssociationId\"));",
+                  "        pm.expect(data.display_order).to.eql(7);",
+                  "        pm.expect(data.caption).to.eql(vars.get(\"runToken\") + \" character_state\");",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{mediaAssetId}}/associations/character_state/{{characterStateAssociationId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{mediaAssetId}}",
+                "associations",
+                "character_state",
+                "{{characterStateAssociationId}}"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"display_order\": 7\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Read asset with files and five association types",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Asset detail reads all linked metadata\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    const vars = pm.collectionVariables;",
+                  "    pm.test(\"There are exactly two file representations with unverified availability\", () => {",
+                  "        pm.expect(data.uuid).to.eql(vars.get(\"mediaAssetUuid\"));",
+                  "        pm.expect(data.files.map(file => file.id)).to.have.members([vars.get(\"originalFileId\"), vars.get(\"thumbnailFileId\")]);",
+                  "        for (const file of data.files) {",
+                  "            pm.expect(file.availability_status).to.eql(\"unverified\");",
+                  "            pm.expect(file.last_checked_at).to.eql(null);",
+                  "        }",
+                  "    });",
+                  "    pm.test(\"Each independent association points to the exact recorded entity\", () => {",
+                  "        for (const [array, key, saved] of [[\"specimens\", \"specimen_reference_id\", \"specimenAssociationId\"], [\"characters\", \"character_id\", \"characterAssociationId\"], [\"character_states\", \"character_state_id\", \"characterStateAssociationId\"], [\"descriptions\", \"description_id\", \"descriptionAssociationId\"], [\"taxa\", \"id\", \"taxonAssociationId\"]]) {",
+                  "            pm.expect(data[array].map(link => link[key]), array).to.eql([vars.get(saved)]);",
+                  "        }",
+                  "        pm.expect(data.character_states[0].display_order).to.eql(7);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{mediaAssetId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{mediaAssetId}}"
+              ]
+            },
+            "description": ""
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Search and unlink",
+      "description": "",
+      "item": [
+        {
+          "name": "Search globally with duplicate matches and page one",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\", \"metadataAssetId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Run-scoped case-insensitive search succeeds\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    pm.test(\"Several match reasons still yield exactly one row for the linked asset\", () => {",
+                  "        const vars = pm.collectionVariables;",
+                  "        pm.expect(data.pagination).to.deep.eql({page: 1, limit: 1, total: 2, total_pages: 2});",
+                  "        pm.expect(data.assets.map(asset => asset.id)).to.eql([vars.get(\"mediaAssetId\")]);",
+                  "        const asset = data.assets[0];",
+                  "        pm.expect(asset.file_count).to.eql(2);",
+                  "        pm.expect(asset.match_reasons.map(reason => reason.type)).to.include.members([\"asset_metadata\", \"original_filename\", \"file_metadata\"]);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets?q={{queryRunToken}}&limit=1&page=1&sort=title_asc",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets"
+              ],
+              "query": [
+                {
+                  "key": "q",
+                  "value": "{{queryRunToken}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1"
+                },
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "sort",
+                  "value": "title_asc"
+                }
+              ]
+            },
+            "description": ""
+          },
+          "response": []
+        },
+        {
+          "name": "Search page two for the metadata-only asset",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\", \"metadataAssetId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Search page two is readable\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    pm.test(\"Metadata-only asset matches with no duplicate or file requirement\", () => {",
+                  "        pm.expect(data.pagination).to.deep.eql({page: 2, limit: 1, total: 2, total_pages: 2});",
+                  "        pm.expect(data.assets.map(asset => asset.id)).to.eql([pm.collectionVariables.get(\"metadataAssetId\")]);",
+                  "        const asset = data.assets[0];",
+                  "        pm.expect(asset.file_count).to.eql(0);",
+                  "        pm.expect(Object.values(asset.association_counts).every(count => count === 0)).to.eql(true);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets?q={{queryRunToken}}&limit=1&page=2&sort=title_asc",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets"
+              ],
+              "query": [
+                {
+                  "key": "q",
+                  "value": "{{queryRunToken}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1"
+                },
+                {
+                  "key": "page",
+                  "value": "2"
+                },
+                {
+                  "key": "sort",
+                  "value": "title_asc"
+                }
+              ]
+            },
+            "description": ""
+          },
+          "response": []
+        },
+        {
+          "name": "Filter exact specimen association and unverified status",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\", \"specimenAssociationId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Filter applies to the global media library\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    pm.test(\"Only the linked run asset has the exact specimen and unverified reference\", () => {",
+                  "        pm.expect(data.pagination.total).to.eql(1);",
+                  "        pm.expect(data.assets.map(asset => asset.id)).to.eql([pm.collectionVariables.get(\"mediaAssetId\")]);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets?q={{runToken}}&association_type=specimen&specimen_reference_id={{specimenId}}&availability_status=unverified",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets"
+              ],
+              "query": [
+                {
+                  "key": "q",
+                  "value": "{{runToken}}"
+                },
+                {
+                  "key": "association_type",
+                  "value": "specimen"
+                },
+                {
+                  "key": "specimen_reference_id",
+                  "value": "{{specimenId}}"
+                },
+                {
+                  "key": "availability_status",
+                  "value": "unverified"
+                }
+              ]
+            },
+            "description": ""
+          },
+          "response": []
+        },
+        {
+          "name": "Remove the test specimen association",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\", \"specimenAssociationId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Only the specimen link is deleted\", () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{mediaAssetId}}/associations/specimen/{{specimenAssociationId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{mediaAssetId}}",
+                "associations",
+                "specimen",
+                "{{specimenAssociationId}}"
+              ]
+            },
+            "description": ""
+          },
+          "response": []
+        },
+        {
+          "name": "Asset and other associations survive link removal",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Asset still exists after unlinking\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    pm.test(\"Exact asset and other records persist when specimen link is removed\", () => {",
+                  "        const vars = pm.collectionVariables;",
+                  "        pm.expect(data.uuid).to.eql(vars.get(\"mediaAssetUuid\"));",
+                  "        pm.expect(data.specimens).to.eql([]);",
+                  "        pm.expect(data.files).to.have.lengthOf(2);",
+                  "        pm.expect(data.characters).to.have.lengthOf(1);",
+                  "        pm.expect(data.character_states).to.have.lengthOf(1);",
+                  "        pm.expect(data.descriptions).to.have.lengthOf(1);",
+                  "        pm.expect(data.taxa).to.have.lengthOf(1);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{mediaAssetId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{mediaAssetId}}"
+              ]
+            },
+            "description": ""
+          },
+          "response": []
+        },
+        {
+          "name": "Removed specimen remains available in taxonomy",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"specimenAssociationId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Unlinking did not delete the existing voucher\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    pm.test(\"The voucher has the same identity\", () => pm.expect(data.id).to.eql(pm.collectionVariables.get(\"specimenId\")));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/taxonomy/specimen-references/{{specimenId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "taxonomy",
+                "specimen-references",
+                "{{specimenId}}"
+              ]
+            },
+            "description": ""
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Cleanup",
+      "description": "Run this whole folder in order to recover a saved run. It verifies exact run ownership before deleting metadata and links.",
+      "item": [
+        {
+          "name": "Find only this run's assets",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set(\"cleanupCandidates\", \"[]\");",
+                  "pm.variables.set(\"cleanupDeleteQueue\", \"[]\");",
+                  "pm.variables.set(\"cleanupAuditReady\", \"no\");"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Find the saved run by its unique identifier\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    const vars = pm.collectionVariables;",
+                  "    const token = vars.get(\"runToken\");",
+                  "    const summaries = [];",
+                  "    let safe = data.pagination.total <= 100;",
+                  "    for (const [prefix, suffix] of [[\"media\", \"01 media\"], [\"metadata\", \"02 metadata\"]]) {",
+                  "        const title = token + \" \" + suffix;",
+                  "        const matches = data.assets.filter(asset => asset.title === title);",
+                  "        if (!matches.length) continue;",
+                  "        const [asset] = matches;",
+                  "        const savedId = vars.get(prefix + \"AssetId\");",
+                  "        const savedUuid = vars.get(prefix + \"AssetUuid\");",
+                  "        if (matches.length !== 1 || !/^[1-9]\\d*$/.test(asset.id) || !/^[0-9a-f-]{36}$/i.test(asset.uuid) ||",
+                  "            (savedId && savedId !== asset.id) || (savedUuid && savedUuid !== asset.uuid)) {",
+                  "            safe = false;",
+                  "            continue;",
+                  "        }",
+                  "        summaries.push({id: asset.id, uuid: asset.uuid, title});",
+                  "        vars.set(prefix + \"AssetId\", asset.id);",
+                  "        vars.set(prefix + \"AssetUuid\", asset.uuid);",
+                  "    }",
+                  "    pm.test(\"Cleanup candidates have unique titles and agree with captured identities\", () => {",
+                  "        pm.expect(safe).to.eql(true);",
+                  "    });",
+                  "    if (safe) {",
+                  "        pm.variables.set(\"cleanupCandidates\", JSON.stringify(summaries));",
+                  "        pm.variables.set(\"cleanupAuditReady\", \"yes\");",
+                  "    }",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets?q={{runToken}}&limit=100",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets"
+              ],
+              "query": [
+                {
+                  "key": "q",
+                  "value": "{{runToken}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "100"
+                }
+              ]
+            },
+            "description": "Use this folder to recover an interrupted run. It can rediscover an asset whose creation response was lost."
+          },
+          "response": []
+        },
+        {
+          "name": "Inspect ownership of next cleanup candidate",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const asset = JSON.parse(pm.variables.get(\"cleanupCandidates\") || \"[]\")[0];",
+                  "if (pm.variables.get(\"cleanupAuditReady\") !== \"yes\" || !asset) pm.execution.skipRequest();",
+                  "else pm.variables.set(\"cleanupAssetId\", asset.id);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const candidates = JSON.parse(pm.variables.get(\"cleanupCandidates\"));",
+                  "const asset = candidates.shift();",
+                  "const queue = JSON.parse(pm.variables.get(\"cleanupDeleteQueue\"));",
+                  "const code = pm.response.code;",
+                  "pm.test(\"Cleanup candidate is readable or already gone\", () => pm.expect(code).to.be.oneOf([200, 404]));",
+                  "if (code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    const owned = data.id === asset.id && data.uuid === asset.uuid && data.title === asset.title;",
+                  "    pm.test(\"Cleanup candidate still matches its exact ID, UUID, and title\", () => pm.expect(owned).to.eql(true));",
+                  "    if (!owned) {",
+                  "        pm.variables.set(\"cleanupAuditReady\", \"no\");",
+                  "    } else {",
+                  "        const token = pm.collectionVariables.get(\"runToken\");",
+                  "        for (const [type, key, array] of [[\"specimen\", \"specimen_reference_id\", \"specimens\"], [\"character\", \"character_id\", \"characters\"], [\"character_state\", \"character_state_id\", \"character_states\"], [\"description\", \"description_id\", \"descriptions\"], [\"taxon\", \"id\", \"taxa\"]]) {",
+                  "            for (const link of data[array]) {",
+                  "                if (link.media_asset_id === asset.id && link.caption === token + \" \" + type && /^[1-9]\\d*$/.test(link[key])) {",
+                  "                    queue.push({path: asset.id + \"/associations/\" + type + \"/\" + link[key], kind: type + \" link\"});",
+                  "                }",
+                  "            }",
+                  "        }",
+                  "        for (const file of data.files) {",
+                  "            const isOriginal = file.repository_key === \"hosting_public\" && file.storage_key === \"media/\" + token + \" original.jpg\";",
+                  "            const isThumbnail = file.repository_key === \"external_url\" && file.storage_key === \"https://example.invalid/\" + token + \"-thumbnail.jpg\";",
+                  "            if (file.media_asset_id === asset.id && /^[1-9]\\d*$/.test(file.id) && (isOriginal || isThumbnail)) {",
+                  "                queue.push({path: asset.id + \"/files/\" + file.id, kind: \"file reference\"});",
+                  "            }",
+                  "        }",
+                  "        queue.push({path: asset.id, kind: \"asset\"});",
+                  "    }",
+                  "} else if (code !== 404) {",
+                  "    pm.variables.set(\"cleanupAuditReady\", \"no\");",
+                  "}",
+                  "pm.variables.set(\"cleanupCandidates\", JSON.stringify(candidates));",
+                  "pm.variables.set(\"cleanupDeleteQueue\", JSON.stringify(queue));",
+                  "if (pm.variables.get(\"cleanupAuditReady\") === \"yes\" && candidates.length) pm.execution.setNextRequest(pm.info.requestName);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{cleanupAssetId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{cleanupAssetId}}"
+              ]
+            },
+            "description": "Reads detail to match the run-owned links and exact registered paths. Unrelated links and files never enter the delete queue."
+          },
+          "response": []
+        },
+        {
+          "name": "Delete next audited run-owned record",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const entry = JSON.parse(pm.variables.get(\"cleanupDeleteQueue\") || \"[]\")[0];",
+                  "if (pm.variables.get(\"cleanupAuditReady\") !== \"yes\" || !entry ||",
+                  "    !/^[1-9]\\d*(?:\\/(?:files|associations\\/(?:specimen|character|character_state|description|taxon))\\/[1-9]\\d*)?$/.test(entry.path)) {",
+                  "    pm.execution.skipRequest();",
+                  "} else {",
+                  "    pm.variables.set(\"cleanupPath\", entry.path);",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const queue = JSON.parse(pm.variables.get(\"cleanupDeleteQueue\"));",
+                  "const entry = queue.shift();",
+                  "pm.test(\"Run-owned \" + entry.kind + \" deleted or already absent\", () => {",
+                  "    pm.expect(pm.response.code).to.be.oneOf([204, 404]);",
+                  "});",
+                  "pm.variables.set(\"cleanupDeleteQueue\", JSON.stringify(queue));",
+                  "if (queue.length) pm.execution.setNextRequest(pm.info.requestName);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{cleanupPath}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{cleanupPath}}"
+              ]
+            },
+            "description": "Deletes associations and file references before their parent asset. The queue is rebuilt from live detail in each cleanup run."
+          },
+          "response": []
+        },
+        {
+          "name": "Confirm linked test asset is deleted",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"mediaAssetId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Deleted test asset is absent by ID\", () => pm.response.to.have.status(404));",
+                  "if (pm.response.code === 404) {",
+                  "    const data = pm.response.json();",
+                  "    pm.test(\"Controlled error\", () => pm.expect(data.error).to.match(/media asset not found/i));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{mediaAssetId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{mediaAssetId}}"
+              ]
+            },
+            "description": ""
+          },
+          "response": []
+        },
+        {
+          "name": "Confirm metadata-only test asset is deleted",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([\"metadataAssetId\"].some(name => !/^[1-9]\\d*$/.test(pm.collectionVariables.get(name) || \"\"))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Deleted metadata-only asset is absent by ID\", () => pm.response.to.have.status(404));",
+                  "if (pm.response.code === 404) {",
+                  "    const data = pm.response.json();",
+                  "    pm.test(\"Controlled error\", () => pm.expect(data.error).to.match(/media asset not found/i));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets/{{metadataAssetId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets",
+                "{{metadataAssetId}}"
+              ]
+            },
+            "description": ""
+          },
+          "response": []
+        },
+        {
+          "name": "Verify cleanup by run identifier",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Verify final run-scoped search\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    const vars = pm.collectionVariables;",
+                  "    const remaining = data.assets.filter(asset => [",
+                  "        vars.get(\"runToken\") + \" 01 media\",",
+                  "        vars.get(\"runToken\") + \" 02 metadata\",",
+                  "    ].includes(asset.title));",
+                  "    const complete = pm.variables.get(\"cleanupAuditReady\") === \"yes\" &&",
+                  "        data.pagination.total <= 100 && remaining.length === 0;",
+                  "    pm.test(\"All run-owned assets and their dependent records are gone\", () => {",
+                  "        pm.expect(remaining.map(asset => asset.id), \"Remaining assets\").to.eql([]);",
+                  "        pm.expect(complete, \"Cleanup audit completed\").to.eql(true);",
+                  "    });",
+                  "    if (complete) vars.unset(\"runBaseUrl\");",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/media/assets?q={{runToken}}&limit=100",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "media",
+                "assets"
+              ],
+              "query": [
+                {
+                  "key": "q",
+                  "value": "{{runToken}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "100"
+                }
+              ]
+            },
+            "description": ""
+          },
+          "response": []
+        }
+      ]
+    }
+  ]
+}

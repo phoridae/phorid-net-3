@@ -127,6 +127,9 @@ function mutation(handler, status = 200, deleteConflictMessage = "Cannot delete 
       }
       if (error.status) return res.status(error.status).json({ error: error.message });
       if (["ER_ROW_IS_REFERENCED_2", "ER_NO_REFERENCED_ROW_2", "ER_ROW_IS_REFERENCED", "ER_NO_REFERENCED_ROW"].includes(error.code)) {
+        if (req.method === "DELETE" && /\bfk_(?:specimen|character|character_state|description|taxon)_media_/.test(error.message)) {
+          return res.status(409).json({ error: "Cannot delete while media associations reference this resource or its related records" });
+        }
         return res.status(409).json({ error: req.method === "DELETE"
           ? deleteConflictMessage : "Edit conflicts with an existing relationship" });
       }
@@ -142,14 +145,25 @@ function mutation(handler, status = 200, deleteConflictMessage = "Cannot delete 
 
 // Let the authoritative database constraints perform permitted cascades and
 // reject restricted relationships. Never manually remove dependencies here.
-for (const [resource, table, conflictMessage] of [
-  ["workspaces", "workspaces", "Cannot delete workspace: its descriptions are referenced by an identification key"],
-  ["species", "species", "Cannot delete species: its descriptions are referenced by an identification key"],
-  ["characters", "characters", "Cannot delete character: it is referenced by observations or an identification key"],
-  ["descriptions", "species_descriptions", "Cannot delete description: it is referenced by an identification key"],
+for (const [resource, table, mediaReferences, conflictMessage] of [
+  ["workspaces", "workspaces", `SELECT dm.description_id FROM description_media dm
+    JOIN species_descriptions sd ON sd.id = dm.description_id WHERE sd.workspace_id = ? LIMIT 1`,
+  "Cannot delete workspace: its descriptions are referenced by an identification key"],
+  ["species", "species", `SELECT id FROM taxon_media WHERE species_id = ? UNION ALL
+    SELECT dm.description_id FROM description_media dm
+    JOIN species_descriptions sd ON sd.id = dm.description_id WHERE sd.species_id = ? LIMIT 1`,
+  "Cannot delete species: its descriptions are referenced by an identification key"],
+  ["characters", "characters", `SELECT character_id FROM character_media WHERE character_id = ? UNION ALL
+    SELECT sm.character_state_id FROM character_state_media sm
+    JOIN character_states s ON s.id = sm.character_state_id WHERE s.character_id = ? LIMIT 1`,
+  "Cannot delete character: it is referenced by observations or an identification key"],
+  ["descriptions", "species_descriptions", "SELECT description_id FROM description_media WHERE description_id = ? LIMIT 1",
+    "Cannot delete description: it is referenced by an identification key"],
 ]) {
   router.delete(`/${resource}/:id`, mutation(async (req, db) => {
     await find(db, table, req.params.id);
+    const mediaParams = resource === "species" || resource === "characters" ? [req.params.id, req.params.id] : [req.params.id];
+    await conflictIf(db, mediaReferences, mediaParams, "Cannot delete while media associations reference this resource or its related records");
     if (resource === "species") await conflictIf(db, "SELECT specimen_reference_id FROM workspace_specimen_identifications WHERE species_id = ? LIMIT 1 FOR UPDATE", [req.params.id], "Cannot delete species: workspace specimen identifications reference it");
     await db.query(`DELETE FROM ${table} WHERE id = ?`, [req.params.id]);
   }, 204, conflictMessage));
@@ -231,6 +245,9 @@ router.delete("/workspaces/:id/species/:speciesId", mutation(async (req, db) => 
   await find(db, "workspaces", req.params.id);
   const params = [req.params.id, req.params.speciesId];
   if (!(await rows(db, "SELECT species_id FROM workspace_species WHERE workspace_id = ? AND species_id = ? FOR UPDATE", params)).length) fail(404, "Species membership not found");
+  await conflictIf(db, `SELECT dm.description_id FROM description_media dm
+    JOIN species_descriptions sd ON sd.id = dm.description_id
+    WHERE sd.workspace_id = ? AND sd.species_id = ? LIMIT 1`, params, "Cannot remove species while its workspace descriptions have media associations");
   await conflictIf(db, `SELECT kd.description_id FROM key_descriptions kd
     JOIN species_descriptions sd ON sd.id = kd.description_id
     WHERE sd.workspace_id = ? AND sd.species_id = ?`, params, "Descriptions are used by an identification key");
@@ -291,6 +308,7 @@ router.delete("/characters/:id/states/:stateId", mutation(async (req, db) => {
   await find(db, "characters", req.params.id);
   const state = await find(db, "character_states", req.params.stateId);
   if (String(state.character_id) !== req.params.id) fail(404, "State not found for character");
+  await conflictIf(db, "SELECT media_asset_id FROM character_state_media WHERE character_state_id = ? LIMIT 1", [req.params.stateId], "Cannot delete a state with media associations");
   await conflictIf(db, "SELECT observation_id FROM observation_states WHERE state_id = ? LIMIT 1", [req.params.stateId], "State is used by observations");
   await conflictIf(db, "SELECT specimen_observation_id FROM specimen_observation_states WHERE state_id = ? LIMIT 1", [req.params.stateId], "State is used by specimen observations");
   await db.query("DELETE FROM character_states WHERE id = ?", [req.params.stateId]);
@@ -677,6 +695,7 @@ router.patch("/specimen-references/:id", mutation(async (req, db) => {
 }));
 router.delete("/specimen-references/:id", mutation(async (req, db) => {
   await find(db, "specimen_references", req.params.id);
+  await conflictIf(db, "SELECT media_asset_id FROM specimen_media WHERE specimen_reference_id = ? LIMIT 1", [req.params.id], "Cannot delete a specimen with media associations");
   const assertions = await rows(db, "SELECT observed_by_uid FROM specimen_observations WHERE specimen_reference_id = ? FOR UPDATE", [req.params.id]);
   if (assertions.some((assertion) => assertion.observed_by_uid !== req.user.uid)) {
     fail(409, "Cannot delete a specimen with observations recorded by another researcher or with unknown attribution");
